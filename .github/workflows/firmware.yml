@@ -61,8 +61,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential gawk gettext file rsync unzip zstd \
-            python3 libncurses-dev libelf-dev libssl-dev qemu-utils xorriso \
-            dosfstools mtools e2fsprogs fdisk
+            python3 libncurses-dev libelf-dev libssl-dev e2fsprogs fdisk
 
       - name: Build with the official ImageBuilder
         if: steps.version.outputs.existing == ''
@@ -78,6 +77,15 @@ jobs:
             sha256sum --check --strict
           tar --zstd -xf "$archive"
           build_dir="${archive%.tar.zst}"
+          config="$build_dir/.config"
+          sed -i -E 's/^CONFIG_(TARGET_ROOTFS_SQUASHFS|TARGET_ROOTFS_TARGZ|TARGET_IMAGES_GZIP|GRUB_IMAGES|ISO_IMAGES|QCOW2_IMAGES|VDI_IMAGES|VMDK_IMAGES|VHDX_IMAGES)=y$/# CONFIG_\1 is not set/' "$config"
+          grep -qx 'CONFIG_TARGET_ROOTFS_EXT4FS=y' "$config"
+          grep -qx 'CONFIG_GRUB_EFI_IMAGES=y' "$config"
+          # The generic profile normally also builds a standalone rootfs
+          # and exports the kernel. Request only the combined EFI disk image.
+          profile="$build_dir/target/linux/x86/image/64.mk"
+          sed -i '/^define Device\/generic$/a\  IMAGES := combined-efi.img\n  ARTIFACTS :=\n  KERNEL_INSTALL := 0' "$profile"
+          grep -qx '  IMAGES := combined-efi.img' "$profile"
           custom_files="$RUNNER_TEMP/firmware-files"
           mkdir -p "$custom_files/etc/uci-defaults"
           cat > "$custom_files/etc/uci-defaults/99-ustc-apk-mirror" <<'EOF'
@@ -103,24 +111,12 @@ jobs:
           mkdir "$RUNNER_TEMP/release" "$RUNNER_TEMP/raw"
           cd "$RUNNER_TEMP/images"
           expected_bytes=$((ROOTFS_MIB * 1024 * 1024))
-          images=( *-generic-ext4-combined-efi.img.gz )
+          images=( *-generic-ext4-combined-efi.img )
           test "${#images[@]}" -eq 1
           test -f "${images[0]}"
-          raw="$RUNNER_TEMP/raw/${images[0]%.gz}"
+          raw="$RUNNER_TEMP/raw/${images[0]}"
           rootfs="$RUNNER_TEMP/rootfs.ext4"
-          # Read the gzip member and validate its CRC. OpenWrt may append
-          # sysupgrade metadata after the member, outside the raw disk image.
-          python3 - "${images[0]}" "$raw" <<'PY'
-          import sys
-          import zlib
-
-          decoder = zlib.decompressobj(wbits=31)
-          with open(sys.argv[1], "rb") as source, open(sys.argv[2], "wb") as output:
-              while (chunk := source.read(32 * 1024)) and not decoder.eof:
-                  output.write(decoder.decompress(chunk))
-              if not decoder.eof:
-                  sys.exit("Incomplete gzip member")
-          PY
+          mv "${images[0]}" "$raw"
           layout=$(sfdisk --json "$raw")
           jq -e '.partitiontable.label == "gpt"' <<< "$layout"
           read -r start sectors sector_size < <(jq -r '
@@ -137,7 +133,7 @@ jobs:
           grep -Fq 'https://mirrors.ustc.edu.cn/immortalwrt' <<< "$mirror_script"
           echo "Confirmed GPT root partition and ext4: $expected_bytes bytes"
           cd "$RUNNER_TEMP/release"
-          gzip -n -1c "$raw" > "${images[0]}"
+          gzip -n -1c "$raw" > "${images[0]}.gz"
           sha256sum -- *.gz > SHA256SUMS
 
       - name: Upload the raw EFI IMG
