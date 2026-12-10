@@ -1,0 +1,162 @@
+name: Build ImmortalWrt x86-64
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/firmware.yml']
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Stable version, e.g. 25.12.2. Leave blank for latest.'
+        type: string
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: immortalwrt-release
+  cancel-in-progress: false
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ROOTFS_MIB: 3072
+      UPSTREAM: https://downloads.immortalwrt.org/releases
+    steps:
+      - name: Select stable version
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          version="$REQUESTED_VERSION"
+          if [[ -z "$version" ]]; then
+            index=$(curl -fsSL --retry 3 "$UPSTREAM/")
+            version=$(grep -oE 'href="[0-9]+\.[0-9]+\.[0-9]+/"' <<< "$index" |
+              cut -d '"' -f 2 | tr -d '/' | sort -Vu | tail -n 1)
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version-rootfs-3g"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # Read the release list so API errors fail the job instead of triggering a duplicate build.
+          existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag and .draft == false) | .tag_name')
+          if [[ -n "$existing" ]]; then
+            echo "Already published: $tag"
+          fi
+          echo "existing=$existing" >> "$GITHUB_OUTPUT"
+
+      - name: Install ImageBuilder dependencies
+        if: steps.version.outputs.existing == ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gawk gettext file rsync unzip zstd \
+            python3 libncurses-dev libelf-dev libssl-dev qemu-utils xorriso \
+            dosfstools mtools e2fsprogs fdisk
+
+      - name: Build with the official ImageBuilder
+        if: steps.version.outputs.existing == ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          source_url="$UPSTREAM/$VERSION/targets/x86/64"
+          archive="immortalwrt-imagebuilder-$VERSION-x86-64.Linux-x86_64.tar.zst"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO --retry 3 "$source_url/sha256sums"
+          curl -fsSLO --retry 3 "$source_url/$archive"
+          awk -v name="$archive" '$2 == name || $2 == "*" name' sha256sums |
+            sha256sum --check --strict
+          tar --zstd -xf "$archive"
+          build_dir="${archive%.tar.zst}"
+          custom_files="$RUNNER_TEMP/firmware-files"
+          mkdir -p "$custom_files/etc/uci-defaults"
+          cat > "$custom_files/etc/uci-defaults/99-ustc-apk-mirror" <<'EOF'
+          #!/bin/sh
+          [ -z "$IPKG_INSTROOT" ] || exit 1
+
+          mirror='https://mirrors.ustc.edu.cn/immortalwrt'
+          feeds='/etc/apk/repositories.d/distfeeds.list'
+          uci -q get 'system.@imm_init[0]' >/dev/null ||
+              uci add system imm_init >/dev/null || exit 1
+          uci set "system.@imm_init[0].apk_mirror=$mirror" &&
+              uci commit system &&
+              sed -i \
+                  -e "s|https://downloads\.immortalwrt\.org|$mirror|g" \
+                  -e "s|https://mirrors\.vsean\.net/openwrt|$mirror|g" "$feeds"
+          EOF
+          make -C "$build_dir" image PROFILE=generic ROOTFS_PARTSIZE="$ROOTFS_MIB" \
+            FILES="$custom_files" BIN_DIR="$RUNNER_TEMP/images"
+
+      - name: Verify and package the EFI image
+        if: steps.version.outputs.existing == ''
+        run: |
+          mkdir "$RUNNER_TEMP/release" "$RUNNER_TEMP/raw"
+          cd "$RUNNER_TEMP/images"
+          expected_bytes=$((ROOTFS_MIB * 1024 * 1024))
+          images=( *-generic-ext4-combined-efi.img.gz )
+          test "${#images[@]}" -eq 1
+          test -f "${images[0]}"
+          raw="$RUNNER_TEMP/raw/${images[0]%.gz}"
+          rootfs="$RUNNER_TEMP/rootfs.ext4"
+          # Read the gzip member and validate its CRC. OpenWrt may append
+          # sysupgrade metadata after the member, outside the raw disk image.
+          python3 - "${images[0]}" "$raw" <<'PY'
+          import sys
+          import zlib
+
+          decoder = zlib.decompressobj(wbits=31)
+          with open(sys.argv[1], "rb") as source, open(sys.argv[2], "wb") as output:
+              while (chunk := source.read(32 * 1024)) and not decoder.eof:
+                  output.write(decoder.decompress(chunk))
+              if not decoder.eof:
+                  sys.exit("Incomplete gzip member")
+          PY
+          layout=$(sfdisk --json "$raw")
+          jq -e '.partitiontable.label == "gpt"' <<< "$layout"
+          read -r start sectors sector_size < <(jq -r '
+            .partitiontable | [.partitions[1].start, .partitions[1].size, .sectorsize] | @tsv
+          ' <<< "$layout")
+          test "$((sectors * sector_size))" -eq "$expected_bytes"
+          dd if="$raw" of="$rootfs" bs=4M iflag=skip_bytes,count_bytes \
+            skip="$((start * sector_size))" count="$expected_bytes" conv=sparse status=none
+          stats=$(dumpe2fs -h "$rootfs" 2>/dev/null)
+          blocks=$(awk -F: '$1 == "Block count" {print $2 + 0}' <<< "$stats")
+          block_size=$(awk -F: '$1 == "Block size" {print $2 + 0}' <<< "$stats")
+          test "$((blocks * block_size))" -eq "$expected_bytes"
+          mirror_script=$(debugfs -R 'cat /etc/uci-defaults/99-ustc-apk-mirror' "$rootfs" 2>/dev/null)
+          grep -Fq 'https://mirrors.ustc.edu.cn/immortalwrt' <<< "$mirror_script"
+          echo "Confirmed GPT root partition and ext4: $expected_bytes bytes"
+          cd "$RUNNER_TEMP/release"
+          gzip -n -1c "$raw" > "${images[0]}"
+          sha256sum -- *.gz > SHA256SUMS
+
+      - name: Upload the raw EFI IMG
+        if: steps.version.outputs.existing == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-${{ steps.version.outputs.version }}-x86-64-efi-img
+          path: ${{ runner.temp }}/raw/*.img
+          if-no-files-found: error
+          compression-level: 1
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.existing == ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          cd "$RUNNER_TEMP/release"
+          gh release create "$TAG" --target "$GITHUB_SHA" \
+            --title "ImmortalWrt $VERSION x86-64 · 3 GiB ext4" \
+            --notes "基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 3072 MiB。解压 .img.gz 得到 .img。" \
+            -- *.gz SHA256SUMS
