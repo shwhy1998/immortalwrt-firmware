@@ -61,7 +61,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential gawk gettext file rsync unzip zstd \
-            python3 libncurses-dev libelf-dev libssl-dev e2fsprogs fdisk
+            python3 libncurses-dev libelf-dev libssl-dev dosfstools mtools e2fsprogs fdisk
 
       - name: Build with the official ImageBuilder
         if: steps.version.outputs.existing == ''
@@ -84,7 +84,7 @@ jobs:
           # The generic profile normally also builds a standalone rootfs
           # and exports the kernel. Request only the combined EFI disk image.
           profile="$build_dir/target/linux/x86/image/64.mk"
-          sed -i '/^define Device\/generic$/a\  IMAGES := combined-efi.img\n  ARTIFACTS :=\n  KERNEL_INSTALL := 0' "$profile"
+          sed -i '/^define Device\/generic$/a\  IMAGES := combined-efi.img\n  ARTIFACTS :=\n  KERNEL_INSTALL :=' "$profile"
           grep -qx '  IMAGES := combined-efi.img' "$profile"
           custom_files="$RUNNER_TEMP/firmware-files"
           mkdir -p "$custom_files/etc/uci-defaults"
