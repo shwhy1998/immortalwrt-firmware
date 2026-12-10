@@ -11,6 +11,10 @@ on:
       version:
         description: 'Stable version, e.g. 25.12.2. Leave blank for latest.'
         type: string
+      rebuild:
+        description: 'Build again even if the version already has a release.'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -37,6 +41,7 @@ jobs:
         id: version
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
+          REBUILD: ${{ inputs.rebuild }}
         run: |
           version="$REQUESTED_VERSION"
           if [[ -z "$version" ]]; then
@@ -55,16 +60,28 @@ jobs:
             echo "Already published: $tag"
           fi
           echo "existing=$existing" >> "$GITHUB_OUTPUT"
+          if [[ -z "$existing" || "$REBUILD" == true ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore and save the versioned build cache
+        if: steps.version.outputs.build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/immortalwrt-imagebuilder-${{ steps.version.outputs.version }}-x86-64.Linux-x86_64.tar.zst
+            ${{ runner.temp }}/immortalwrt-imagebuilder-${{ steps.version.outputs.version }}-x86-64.Linux-x86_64/dl
+          key: immortalwrt-imagebuilder-ubuntu24-x86_64-${{ steps.version.outputs.version }}-v1
 
       - name: Install ImageBuilder dependencies
-        if: steps.version.outputs.existing == ''
+        if: steps.version.outputs.build == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential gawk gettext file rsync unzip zstd \
             python3 libncurses-dev libelf-dev libssl-dev dosfstools mtools e2fsprogs fdisk
 
       - name: Build with the official ImageBuilder
-        if: steps.version.outputs.existing == ''
+        if: steps.version.outputs.build == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -72,9 +89,12 @@ jobs:
           archive="immortalwrt-imagebuilder-$VERSION-x86-64.Linux-x86_64.tar.zst"
           cd "$RUNNER_TEMP"
           curl -fsSLO --retry 3 "$source_url/sha256sums"
-          curl -fsSLO --retry 3 "$source_url/$archive"
           awk -v name="$archive" '$2 == name || $2 == "*" name' sha256sums |
-            sha256sum --check --strict
+            tee imagebuilder.sha256
+          if [[ ! -f "$archive" ]] || ! sha256sum --check --strict imagebuilder.sha256; then
+            curl -fsSLO --retry 3 "$source_url/$archive"
+            sha256sum --check --strict imagebuilder.sha256
+          fi
           tar --zstd -xf "$archive"
           build_dir="${archive%.tar.zst}"
           config="$build_dir/.config"
@@ -106,7 +126,7 @@ jobs:
             FILES="$custom_files" BIN_DIR="$RUNNER_TEMP/images"
 
       - name: Verify and package the EFI image
-        if: steps.version.outputs.existing == ''
+        if: steps.version.outputs.build == 'true'
         run: |
           mkdir "$RUNNER_TEMP/release" "$RUNNER_TEMP/raw"
           cd "$RUNNER_TEMP/images"
@@ -137,7 +157,7 @@ jobs:
           sha256sum -- *.gz > SHA256SUMS
 
       - name: Upload the raw EFI IMG
-        if: steps.version.outputs.existing == ''
+        if: steps.version.outputs.build == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: immortalwrt-${{ steps.version.outputs.version }}-x86-64-efi-img
@@ -146,7 +166,7 @@ jobs:
           compression-level: 1
 
       - name: Publish GitHub Release
-        if: steps.version.outputs.existing == ''
+        if: steps.version.outputs.build == 'true' && steps.version.outputs.existing == ''
         env:
           VERSION: ${{ steps.version.outputs.version }}
           TAG: ${{ steps.version.outputs.tag }}
