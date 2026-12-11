@@ -1,21 +1,14 @@
-# ImmortalWrt x86_64 EFI · 4 GiB ext4
+# ImmortalWrt Firmware
 
-使用 [ImmortalWrt 官方 ImageBuilder](https://downloads.immortalwrt.org/releases/)，构建目标只有 x86_64 UEFI 的 ext4 裸磁盘 IMG。使用上游默认软件包，根分区和 ext4 文件系统均为 4096 MiB。
+基于 [ImmortalWrt 官方 ImageBuilder](https://downloads.immortalwrt.org/releases/) 构建的 x86_64 固件，适用于 UEFI 启动的软路由和虚拟机。镜像采用 ext4，根分区为 4 GiB（4096 MiB）。首次启动后，系统 APK 软件源使用[中科大 ImmortalWrt 镜像](https://mirrors.ustc.edu.cn/help/immortalwrt.html)。
 
-首次启动会将系统的 APK 软件源设为 [中科大 ImmortalWrt 镜像](https://mirrors.ustc.edu.cn/help/immortalwrt.html)。构建使用 ImmortalWrt 官方源。
+## 下载和使用
 
-构建从私有仓库的 Actions Secret 读取 root 密码哈希，并直接写入镜像的 `/etc/shadow`。保留配置升级时，设备上的密码可能随旧配置恢复。
+在 [Releases](https://github.com/shwhy1998/immortalwrt-firmware/releases) 下载 `ext4-combined-efi.img.gz`，并通过同页的 `SHA256SUMS` 校验。
 
-## 下载
+- **全新安装**可解压得到 `.img`，再写入目标磁盘。
+- **系统升级**可在 LuCI 的「备份与更新」直接上传 `.img.gz`，按需选择保留配置。
 
-[GitHub Releases](https://github.com/shwhy1998/immortalwrt-x86-3g/releases) 提供 `ext4-combined-efi.img.gz` 和 `SHA256SUMS`。解压得到 `ext4-combined-efi.img`。
+## 版本更新
 
-固件按 UEFI 模式启动。部署前备份现有路由配置，并在新虚拟机测试。
-
-## 自动构建
-
-GitHub Actions 每天北京时间 02:17 检查上游，从 25.12.2 起只构建最新稳定版。该版本已发布时跳过构建。发布前检查 GPT 根分区和 ext4 文件系统的实际大小。
-
-定时任务按实际发布记录保留最近三个版本号，清理更旧版本的 Releases 和标签。
-
-构建缓存按 ImmortalWrt 版本和目标架构区分，保存官方 ImageBuilder 压缩包与下载的构建依赖。确认最新稳定版已发布后，清理其他版本的构建缓存。下载包每次都按上游 SHA-256 核对。手动运行时勾选 `rebuild` 可以重新构建和验证已发布的最新版本，现有 Release 保持原样。
+GitHub Actions 每天北京时间 02:17 检查并构建最新的 ImmortalWrt 稳定版。Releases 保留最近三个已发布的上游版本，构建缓存只保留最新已发布版本。

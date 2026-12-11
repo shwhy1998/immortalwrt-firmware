@@ -207,7 +207,7 @@ jobs:
           cd "$RUNNER_TEMP/release"
           gh release create "$TAG" --target "$GITHUB_SHA" \
             --latest \
-            --title "ImmortalWrt $VERSION x86-64 · 4 GiB ext4" \
+            --title "ImmortalWrt $VERSION" \
             --notes "基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 4096 MiB。镜像内已设置 root 密码哈希。解压 .img.gz 得到 .img。" \
             -- *.gz SHA256SUMS
 
