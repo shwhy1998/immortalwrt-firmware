@@ -52,7 +52,7 @@ jobs:
             cut -d '"' -f 2 | tr -d '/' | sort -Vu | tail -n 1)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$(printf '%s\n' "$FIRST_VERSION" "$version" | sort -V | tail -n 1)" == "$version" ]]
-          tag="v$version-rootfs-4g-r2"
+          tag="v$version-rootfs-4g-r3"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           # Read the release list so API errors fail the job instead of triggering a duplicate build.
@@ -109,22 +109,6 @@ jobs:
           profile="$build_dir/target/linux/x86/image/64.mk"
           sed -i '/^define Device\/generic$/a\  IMAGES := combined-efi.img\n  ARTIFACTS :=\n  KERNEL_INSTALL :=' "$profile"
           grep -qx '  IMAGES := combined-efi.img' "$profile"
-          custom_files="$RUNNER_TEMP/firmware-files"
-          mkdir -p "$custom_files/etc/uci-defaults"
-          cat > "$custom_files/etc/uci-defaults/99-ustc-apk-mirror" <<'EOF'
-          #!/bin/sh
-          [ -z "$IPKG_INSTROOT" ] || exit 1
-
-          mirror='https://mirrors.ustc.edu.cn/immortalwrt'
-          feeds='/etc/apk/repositories.d/distfeeds.list'
-          uci -q get 'system.@imm_init[0]' >/dev/null ||
-              uci add system imm_init >/dev/null || exit 1
-          uci set "system.@imm_init[0].apk_mirror=$mirror" &&
-              uci commit system &&
-              sed -i \
-                  -e "s|https://downloads\.immortalwrt\.org|$mirror|g" \
-                  -e "s|https://mirrors\.vsean\.net/openwrt|$mirror|g" "$feeds"
-          EOF
           hash_writer="$RUNNER_TEMP/set-root-password-hash.py"
           cat > "$hash_writer" <<'PY'
           import os
@@ -159,7 +143,7 @@ jobs:
           makefile.write_text(source.replace(recipe, recipe + hook))
           PY
           make -C "$build_dir" image PROFILE=generic ROOTFS_PARTSIZE="$ROOTFS_MIB" \
-            FILES="$custom_files" BIN_DIR="$RUNNER_TEMP/images"
+            BIN_DIR="$RUNNER_TEMP/images"
 
       - name: Verify and package the EFI image
         if: steps.version.outputs.build == 'true'
@@ -186,8 +170,6 @@ jobs:
           blocks=$(awk -F: '$1 == "Block count" {print $2 + 0}' <<< "$stats")
           block_size=$(awk -F: '$1 == "Block size" {print $2 + 0}' <<< "$stats")
           test "$((blocks * block_size))" -eq "$expected_bytes"
-          mirror_script=$(debugfs -R 'cat /etc/uci-defaults/99-ustc-apk-mirror' "$rootfs" 2>/dev/null)
-          grep -Fq 'https://mirrors.ustc.edu.cn/immortalwrt' <<< "$mirror_script"
           image_root_hash=$(debugfs -R 'cat /etc/shadow' "$rootfs" 2>/dev/null |
             awk -F: '$1 == "root" { print $2 }')
           test -n "$FIRMWARE_ROOT_PASSWORD_HASH"
