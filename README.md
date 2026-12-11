@@ -2,7 +2,7 @@
 
 使用 [ImmortalWrt 官方 ImageBuilder](https://downloads.immortalwrt.org/releases/)，构建目标只有 x86_64 UEFI 的 ext4 裸磁盘 IMG。使用上游默认软件包，根分区和 ext4 文件系统均为 4096 MiB。
 
-首次启动会将系统的 APK 软件源设为 [中科大 ImmortalWrt 镜像](https://mirrors.ustc.edu.cn/help/immortalwrt.html)。构建使用 ImmortalWrt 官方源。
+构建时将 [中科大 ImmortalWrt 镜像](https://mirrors.ustc.edu.cn/help/immortalwrt.html) 直接写入成品的 `/etc/apk/repositories.d/distfeeds.list`。ImageBuilder 和构建依赖仍使用 ImmortalWrt 官方源。
 
 构建从私有仓库的 Actions Secret 读取 root 密码哈希，并直接写入镜像的 `/etc/shadow`。保留配置升级时，设备上的密码可能随旧配置恢复。
 
