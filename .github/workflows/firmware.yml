@@ -50,7 +50,7 @@ jobs:
               cut -d '"' -f 2 | tr -d '/' | sort -Vu | tail -n 1)
           fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          tag="v$version-rootfs-4g"
+          tag="v$version-rootfs-4g-r2"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           # Read the release list so API errors fail the job instead of triggering a duplicate build.
@@ -84,6 +84,7 @@ jobs:
         if: steps.version.outputs.build == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          FIRMWARE_ROOT_PASSWORD_HASH: ${{ secrets.FIRMWARE_ROOT_PASSWORD_HASH }}
         run: |
           source_url="$UPSTREAM/$VERSION/targets/x86/64"
           archive="immortalwrt-imagebuilder-$VERSION-x86-64.Linux-x86_64.tar.zst"
@@ -122,11 +123,46 @@ jobs:
                   -e "s|https://downloads\.immortalwrt\.org|$mirror|g" \
                   -e "s|https://mirrors\.vsean\.net/openwrt|$mirror|g" "$feeds"
           EOF
+          hash_writer="$RUNNER_TEMP/set-root-password-hash.py"
+          cat > "$hash_writer" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          password_hash = os.environ.get("FIRMWARE_ROOT_PASSWORD_HASH", "")
+          if not password_hash.startswith("$") or any(c in password_hash for c in ":\r\n"):
+              sys.exit("Missing or invalid firmware root password hash")
+
+          shadow = Path(sys.argv[1])
+          lines = shadow.read_text(encoding="utf-8").splitlines(keepends=True)
+          entries = [index for index, line in enumerate(lines) if line.startswith("root:")]
+          if len(entries) != 1:
+              sys.exit("Expected exactly one root entry in the image shadow file")
+          index = entries[0]
+          user, _, attributes = lines[index].split(":", 2)
+          lines[index] = f"{user}:{password_hash}:{attributes}"
+          shadow.write_text("".join(lines), encoding="utf-8")
+          PY
+          python3 - "$build_dir/Makefile" "$hash_writer" <<'PY'
+          import shlex
+          import sys
+          from pathlib import Path
+
+          makefile = Path(sys.argv[1])
+          source = makefile.read_text()
+          recipe = "\t$(call prepare_rootfs,$(TARGET_DIR),$(USER_FILES),$(DISABLED_SERVICES))\n"
+          if source.count(recipe) != 1:
+              sys.exit("ImageBuilder root filesystem preparation recipe has changed")
+          hook = f'\t@python3 {shlex.quote(sys.argv[2])} "$(TARGET_DIR)/etc/shadow"\n'
+          makefile.write_text(source.replace(recipe, recipe + hook))
+          PY
           make -C "$build_dir" image PROFILE=generic ROOTFS_PARTSIZE="$ROOTFS_MIB" \
             FILES="$custom_files" BIN_DIR="$RUNNER_TEMP/images"
 
       - name: Verify and package the EFI image
         if: steps.version.outputs.build == 'true'
+        env:
+          FIRMWARE_ROOT_PASSWORD_HASH: ${{ secrets.FIRMWARE_ROOT_PASSWORD_HASH }}
         run: |
           mkdir "$RUNNER_TEMP/release" "$RUNNER_TEMP/raw"
           cd "$RUNNER_TEMP/images"
@@ -151,6 +187,11 @@ jobs:
           test "$((blocks * block_size))" -eq "$expected_bytes"
           mirror_script=$(debugfs -R 'cat /etc/uci-defaults/99-ustc-apk-mirror' "$rootfs" 2>/dev/null)
           grep -Fq 'https://mirrors.ustc.edu.cn/immortalwrt' <<< "$mirror_script"
+          image_root_hash=$(debugfs -R 'cat /etc/shadow' "$rootfs" 2>/dev/null |
+            awk -F: '$1 == "root" { print $2 }')
+          test -n "$FIRMWARE_ROOT_PASSWORD_HASH"
+          test "$image_root_hash" = "$FIRMWARE_ROOT_PASSWORD_HASH"
+          echo 'Confirmed configured root password hash in image'
           echo "Confirmed GPT root partition and ext4: $expected_bytes bytes"
           cd "$RUNNER_TEMP/release"
           gzip -n -1c "$raw" > "${images[0]}.gz"
@@ -174,5 +215,5 @@ jobs:
           cd "$RUNNER_TEMP/release"
           gh release create "$TAG" --target "$GITHUB_SHA" \
             --title "ImmortalWrt $VERSION x86-64 · 4 GiB ext4" \
-            --notes "基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 4096 MiB。解压 .img.gz 得到 .img。" \
+            --notes "基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 4096 MiB。镜像内已设置 root 密码哈希。解压 .img.gz 得到 .img。" \
             -- *.gz SHA256SUMS

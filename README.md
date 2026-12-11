@@ -4,6 +4,8 @@
 
 首次启动会将系统的 APK 软件源设为 [中科大 ImmortalWrt 镜像](https://mirrors.ustc.edu.cn/help/immortalwrt.html)。构建使用 ImmortalWrt 官方源。
 
+构建从私有仓库的 Actions Secret 读取 root 密码哈希，并直接写入镜像的 `/etc/shadow`。保留配置升级时，设备上的密码可能随旧配置恢复。
+
 ## 下载
 
 - [GitHub Releases](https://github.com/shwhy1998/immortalwrt-x86-3g/releases) 提供 `ext4-combined-efi.img.gz` 和 `SHA256SUMS`。解压得到 `ext4-combined-efi.img`。
