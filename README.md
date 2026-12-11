@@ -8,8 +8,7 @@
 
 ## 下载
 
-- [GitHub Releases](https://github.com/shwhy1998/immortalwrt-x86-3g/releases) 提供 `ext4-combined-efi.img.gz` 和 `SHA256SUMS`。解压得到 `ext4-combined-efi.img`。
-- [GitHub Actions](https://github.com/shwhy1998/immortalwrt-x86-3g/actions) 在成功的构建记录里提供包含原始 `.img` 的下载产物。
+[GitHub Releases](https://github.com/shwhy1998/immortalwrt-x86-3g/releases) 提供 `ext4-combined-efi.img.gz` 和 `SHA256SUMS`。解压得到 `ext4-combined-efi.img`。
 
 固件按 UEFI 模式启动。部署前备份现有路由配置，并在新虚拟机测试。
 
@@ -17,6 +16,6 @@
 
 GitHub Actions 每天北京时间 02:17 检查上游，从 25.12.2 起只构建最新稳定版。该版本已发布时跳过构建。发布前检查 GPT 根分区和 ext4 文件系统的实际大小。
 
-定时任务按实际发布记录保留最近三个版本号，清理更旧版本的 Releases、标签和构建产物。Actions 原始 IMG 产物保留 14 天，保留版本的压缩镜像可继续从 Releases 下载。
+定时任务按实际发布记录保留最近三个版本号，清理更旧版本的 Releases 和标签。
 
-构建缓存按 ImmortalWrt 版本和目标架构区分，保存官方 ImageBuilder 压缩包与下载的构建依赖。确认最新稳定版已发布后，清理其他版本的构建缓存。下载包每次都按上游 SHA-256 核对。需要重编已发布的最新版本时，在手动运行界面勾选 `rebuild`，新镜像会出现在该次 Actions 构建产物中。
+构建缓存按 ImmortalWrt 版本和目标架构区分，保存官方 ImageBuilder 压缩包与下载的构建依赖。确认最新稳定版已发布后，清理其他版本的构建缓存。下载包每次都按上游 SHA-256 核对。手动运行时勾选 `rebuild` 可以重新构建和验证已发布的最新版本，现有 Release 保持原样。

@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       rebuild:
-        description: 'Rebuild the latest stable version even if it is already published.'
+        description: 'Rebuild and verify the latest version without replacing an existing release.'
         type: boolean
         default: false
 
@@ -166,15 +166,14 @@ jobs:
         env:
           FIRMWARE_ROOT_PASSWORD_HASH: ${{ secrets.FIRMWARE_ROOT_PASSWORD_HASH }}
         run: |
-          mkdir "$RUNNER_TEMP/release" "$RUNNER_TEMP/raw"
+          mkdir "$RUNNER_TEMP/release"
           cd "$RUNNER_TEMP/images"
           expected_bytes=$((ROOTFS_MIB * 1024 * 1024))
           images=( *-generic-ext4-combined-efi.img )
           test "${#images[@]}" -eq 1
           test -f "${images[0]}"
-          raw="$RUNNER_TEMP/raw/${images[0]}"
+          raw="$RUNNER_TEMP/images/${images[0]}"
           rootfs="$RUNNER_TEMP/rootfs.ext4"
-          mv "${images[0]}" "$raw"
           layout=$(sfdisk --json "$raw")
           jq -e '.partitiontable.label == "gpt"' <<< "$layout"
           read -r start sectors sector_size < <(jq -r '
@@ -198,16 +197,6 @@ jobs:
           cd "$RUNNER_TEMP/release"
           gzip -n -1c "$raw" > "${images[0]}.gz"
           sha256sum -- *.gz > SHA256SUMS
-
-      - name: Upload the raw EFI IMG
-        if: steps.version.outputs.build == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: immortalwrt-${{ steps.version.outputs.version }}-x86-64-efi-img
-          path: ${{ runner.temp }}/raw/*.img
-          if-no-files-found: error
-          compression-level: 1
-          retention-days: 14
 
       - name: Publish GitHub Release
         if: steps.version.outputs.build == 'true' && steps.version.outputs.existing == ''
@@ -268,13 +257,6 @@ jobs:
           ' <<< "$releases")
           echo "Retaining published versions: $retained"
           old_tags=$(stale tag_name "$release_pattern" "$retained" <<< "$releases")
-          artifacts=$(gh api --paginate --slurp "repos/$GH_REPO/actions/artifacts?per_page=100" |
-            jq '[.[].artifacts[]]')
-          old_artifacts=$(stale name '^immortalwrt-(?<version>[0-9]+\.[0-9]+\.[0-9]+)-x86-64-efi-img$' "$retained" <<< "$artifacts")
-
           for tag in $old_tags; do
             gh release delete "$tag" --cleanup-tag --yes
-          done
-          for id in $old_artifacts; do
-            gh api --method DELETE "repos/$GH_REPO/actions/artifacts/$id"
           done
