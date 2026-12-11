@@ -38,6 +38,7 @@ jobs:
       contents: write
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
     env:
       ROOTFS_MIB: 4096
     steps:
@@ -223,19 +224,19 @@ jobs:
 
   cleanup:
     needs: firmware
-    if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     permissions:
       actions: write
       contents: write
     env:
       LATEST_TAG: ${{ needs.firmware.outputs.tag }}
+      LATEST_VERSION: ${{ needs.firmware.outputs.version }}
     steps:
-      - name: Remove generated releases and build files outside the latest three versions
+      - name: Clean older caches and releases
         run: |
           stale() {
-            local field="$1" pattern="$2"
-            jq -r --arg field "$field" --arg pattern "$pattern" --argjson retained "$RETAINED" '
+            local field="$1" pattern="$2" retained="$3"
+            jq -r --arg field "$field" --arg pattern "$pattern" --argjson retained "$retained" '
               .[] | . as $entry | .[$field] | capture($pattern) as $match |
               select(($retained | index($match.version)) == null) |
               if $field == "tag_name" then $entry.tag_name else $entry.id end
@@ -248,24 +249,31 @@ jobs:
           jq -e --arg tag "$LATEST_TAG" '
             any(.[]; .tag_name == $tag)
           ' <<< "$releases" >/dev/null
-          RETAINED=$(jq -c --arg pattern "$release_pattern" '
+          cache_versions=$(jq -cn --arg version "$LATEST_VERSION" '[$version]')
+          caches=$(gh api --paginate --slurp "repos/$GH_REPO/actions/caches?per_page=100" |
+            jq '[.[].actions_caches[]]')
+          old_caches=$(stale key '^immortalwrt-imagebuilder-ubuntu24-x86_64-(?<version>[0-9]+\.[0-9]+\.[0-9]+)-v[0-9]+$' "$cache_versions" <<< "$caches")
+          echo "Retaining ImageBuilder cache for $LATEST_VERSION"
+          for id in $old_caches; do
+            gh api --method DELETE "repos/$GH_REPO/actions/caches/$id"
+          done
+
+          if [[ "$GITHUB_EVENT_NAME" != schedule ]]; then
+            exit 0
+          fi
+
+          retained=$(jq -c --arg pattern "$release_pattern" '
             [.[].tag_name | capture($pattern) | .version] |
             unique | sort_by(split(".") | map(tonumber)) | .[-3:]
           ' <<< "$releases")
-          echo "Retaining published versions: $RETAINED"
-          old_tags=$(stale tag_name "$release_pattern" <<< "$releases")
-          caches=$(gh api --paginate --slurp "repos/$GH_REPO/actions/caches?per_page=100" |
-            jq '[.[].actions_caches[]]')
-          old_caches=$(stale key '^immortalwrt-imagebuilder-ubuntu24-x86_64-(?<version>[0-9]+\.[0-9]+\.[0-9]+)-v[0-9]+$' <<< "$caches")
+          echo "Retaining published versions: $retained"
+          old_tags=$(stale tag_name "$release_pattern" "$retained" <<< "$releases")
           artifacts=$(gh api --paginate --slurp "repos/$GH_REPO/actions/artifacts?per_page=100" |
             jq '[.[].artifacts[]]')
-          old_artifacts=$(stale name '^immortalwrt-(?<version>[0-9]+\.[0-9]+\.[0-9]+)-x86-64-efi-img$' <<< "$artifacts")
+          old_artifacts=$(stale name '^immortalwrt-(?<version>[0-9]+\.[0-9]+\.[0-9]+)-x86-64-efi-img$' "$retained" <<< "$artifacts")
 
           for tag in $old_tags; do
             gh release delete "$tag" --cleanup-tag --yes
-          done
-          for id in $old_caches; do
-            gh api --method DELETE "repos/$GH_REPO/actions/caches/$id"
           done
           for id in $old_artifacts; do
             gh api --method DELETE "repos/$GH_REPO/actions/artifacts/$id"
