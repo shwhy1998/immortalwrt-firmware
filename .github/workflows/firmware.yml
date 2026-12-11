@@ -8,11 +8,8 @@ on:
     - cron: '17 18 * * *'
   workflow_dispatch:
     inputs:
-      version:
-        description: 'One of the latest three stable versions. Leave blank for newest.'
-        type: string
       rebuild:
-        description: 'Build again even if the version already has a release.'
+        description: 'Rebuild the latest stable version even if it is already published.'
         type: boolean
         default: false
 
@@ -34,64 +31,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  versions:
-    runs-on: ubuntu-24.04
-    outputs:
-      selected: ${{ steps.select.outputs.selected }}
-      retained: ${{ steps.select.outputs.retained }}
-      latest: ${{ steps.select.outputs.latest }}
-    steps:
-      - name: Select up to three stable releases from the starting version
-        id: select
-        env:
-          REQUESTED_VERSION: ${{ inputs.version }}
-        run: |
-          index=$(curl -fsSL --retry 3 "$UPSTREAM/")
-          versions=$(grep -oE 'href="[0-9]+\.[0-9]+\.[0-9]+/"' <<< "$index" |
-            cut -d '"' -f 2 | tr -d '/' |
-            awk -F '[.]' -v first="$FIRST_VERSION" '
-              BEGIN { split(first, floor, /[.]/) }
-              ($1 + 0) > (floor[1] + 0) ||
-              (($1 + 0) == (floor[1] + 0) &&
-                (($2 + 0) > (floor[2] + 0) ||
-                 (($2 + 0) == (floor[2] + 0) && ($3 + 0) >= (floor[3] + 0))))
-            ' | sort -Vru | sed -n '1,3p')
-          test -n "$versions"
-          mapfile -t stable <<< "$versions"
-          retained=$(jq -cn --args '$ARGS.positional' "${stable[@]}")
-          selected="$retained"
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            version="${REQUESTED_VERSION:-${stable[0]}}"
-            if ! jq -e --arg version "$version" 'index($version) != null' <<< "$retained" >/dev/null; then
-              echo '::error::Select an eligible stable version from 25.12.2 onward.'
-              exit 1
-            fi
-            selected=$(jq -cn --arg version "$version" '[$version]')
-          fi
-          echo "selected=$selected" >> "$GITHUB_OUTPUT"
-          echo "retained=$retained" >> "$GITHUB_OUTPUT"
-          echo "latest=${stable[0]}" >> "$GITHUB_OUTPUT"
-
   firmware:
-    needs: versions
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        version: ${{ fromJSON(needs.versions.outputs.selected) }}
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     env:
       ROOTFS_MIB: 4096
     steps:
-      - name: Check whether this version is already published
+      - name: Select the latest stable version
         id: version
         env:
-          VERSION: ${{ matrix.version }}
           REBUILD: ${{ inputs.rebuild }}
         run: |
-          version="$VERSION"
+          index=$(curl -fsSL --retry 3 "$UPSTREAM/")
+          version=$(grep -oE 'href="[0-9]+\.[0-9]+\.[0-9]+/"' <<< "$index" |
+            cut -d '"' -f 2 | tr -d '/' | sort -Vu | tail -n 1)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$(printf '%s\n' "$FIRST_VERSION" "$version" | sort -V | tail -n 1)" == "$version" ]]
           tag="v$version-rootfs-4g-r2"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -254,28 +213,23 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           TAG: ${{ steps.version.outputs.tag }}
-          LATEST_VERSION: ${{ needs.versions.outputs.latest }}
         run: |
           cd "$RUNNER_TEMP/release"
-          latest=false
-          if [[ "$VERSION" == "$LATEST_VERSION" ]]; then
-            latest=true
-          fi
           gh release create "$TAG" --target "$GITHUB_SHA" \
-            --latest="$latest" \
+            --latest \
             --title "ImmortalWrt $VERSION x86-64 · 4 GiB ext4" \
             --notes "基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 4096 MiB。镜像内已设置 root 密码哈希。解压 .img.gz 得到 .img。" \
             -- *.gz SHA256SUMS
 
   cleanup:
-    needs: [versions, firmware]
+    needs: firmware
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     permissions:
       actions: write
       contents: write
     env:
-      RETAINED: ${{ needs.versions.outputs.retained }}
+      LATEST_TAG: ${{ needs.firmware.outputs.tag }}
     steps:
       - name: Remove generated releases and build files outside the latest three versions
         run: |
@@ -288,14 +242,18 @@ jobs:
             '
           }
 
+          release_pattern='^v(?<version>[0-9]+\.[0-9]+\.[0-9]+)-rootfs-[34]g(-r[0-9]+)?$'
           releases=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
-            jq 'add // []')
-          # Keep the cleanup gated on all retained versions being published.
-          jq -e --argjson retained "$RETAINED" '
-            map(select(.draft == false) | .tag_name) as $tags |
-            all($retained[]; ("v" + . + "-rootfs-4g-r2") as $tag | $tags | index($tag) != null)
+            jq '[.[][] | select(.draft == false and .prerelease == false)]')
+          jq -e --arg tag "$LATEST_TAG" '
+            any(.[]; .tag_name == $tag)
           ' <<< "$releases" >/dev/null
-          old_tags=$(stale tag_name '^v(?<version>[0-9]+\.[0-9]+\.[0-9]+)-rootfs-[34]g(-r[0-9]+)?$' <<< "$releases")
+          RETAINED=$(jq -c --arg pattern "$release_pattern" '
+            [.[].tag_name | capture($pattern) | .version] |
+            unique | sort_by(split(".") | map(tonumber)) | .[-3:]
+          ' <<< "$releases")
+          echo "Retaining published versions: $RETAINED"
+          old_tags=$(stale tag_name "$release_pattern" <<< "$releases")
           caches=$(gh api --paginate --slurp "repos/$GH_REPO/actions/caches?per_page=100" |
             jq '[.[].actions_caches[]]')
           old_caches=$(stale key '^immortalwrt-imagebuilder-ubuntu24-x86_64-(?<version>[0-9]+\.[0-9]+\.[0-9]+)-v[0-9]+$' <<< "$caches")
