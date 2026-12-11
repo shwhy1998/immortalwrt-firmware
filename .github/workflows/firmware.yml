@@ -34,7 +34,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      ROOTFS_MIB: 3072
+      ROOTFS_MIB: 4096
       UPSTREAM: https://downloads.immortalwrt.org/releases
     steps:
       - name: Select stable version
@@ -50,7 +50,7 @@ jobs:
               cut -d '"' -f 2 | tr -d '/' | sort -Vu | tail -n 1)
           fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          tag="v$version-rootfs-3g"
+          tag="v$version-rootfs-4g"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           # Read the release list so API errors fail the job instead of triggering a duplicate build.
@@ -173,6 +173,6 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/release"
           gh release create "$TAG" --target "$GITHUB_SHA" \
-            --title "ImmortalWrt $VERSION x86-64 · 3 GiB ext4" \
-            --notes "基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 3072 MiB。解压 .img.gz 得到 .img。" \
+            --title "ImmortalWrt $VERSION x86-64 · 4 GiB ext4" \
+            --notes "基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 4096 MiB。解压 .img.gz 得到 .img。" \
             -- *.gz SHA256SUMS

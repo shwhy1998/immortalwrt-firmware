@@ -1,6 +1,6 @@
-# ImmortalWrt x86_64 EFI · 3 GiB ext4
+# ImmortalWrt x86_64 EFI · 4 GiB ext4
 
-使用 [ImmortalWrt 官方 ImageBuilder](https://downloads.immortalwrt.org/releases/)，构建目标只有 x86_64 UEFI 的 ext4 裸磁盘 IMG。使用上游默认软件包，根分区和 ext4 文件系统均为 3072 MiB。
+使用 [ImmortalWrt 官方 ImageBuilder](https://downloads.immortalwrt.org/releases/)，构建目标只有 x86_64 UEFI 的 ext4 裸磁盘 IMG。使用上游默认软件包，根分区和 ext4 文件系统均为 4096 MiB。
 
 首次启动会将系统的 APK 软件源设为 [中科大 ImmortalWrt 镜像](https://mirrors.ustc.edu.cn/help/immortalwrt.html)。构建使用 ImmortalWrt 官方源。
 
