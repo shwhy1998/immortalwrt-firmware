@@ -52,7 +52,7 @@ jobs:
             cut -d '"' -f 2 | tr -d '/' | sort -Vu | tail -n 1)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$(printf '%s\n' "$FIRST_VERSION" "$version" | sort -V | tail -n 1)" == "$version" ]]
-          tag="v$version-rootfs-4g-r3"
+          tag="$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           # Read the release list so API errors fail the job instead of triggering a duplicate build.
@@ -214,7 +214,7 @@ jobs:
             '
           }
 
-          release_pattern='^v(?<version>[0-9]+\.[0-9]+\.[0-9]+)-rootfs-[34]g(-r[0-9]+)?$'
+          release_pattern='^(?<version>[0-9]+\.[0-9]+\.[0-9]+)$'
           releases=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
             jq '[.[][] | select(.draft == false and .prerelease == false)]')
           jq -e --arg tag "$LATEST_TAG" '
