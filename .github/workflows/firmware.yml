@@ -152,7 +152,7 @@ jobs:
           lines[index] = f"{user}:{password_hash}:{attributes}"
           shadow.write_text("".join(lines), encoding="utf-8")
           PY
-          python3 - "$build_dir/Makefile" "$hash_writer" <<'PY'
+          python3 - "$build_dir/Makefile" "$hash_writer" "$build_dir/scripts/gen_image_generic.sh" <<'PY'
           import shlex
           import sys
           from pathlib import Path
@@ -164,6 +164,27 @@ jobs:
               sys.exit("ImageBuilder root filesystem preparation recipe has changed")
           hook = f'\t@python3 {shlex.quote(sys.argv[2])} "$(TARGET_DIR)/etc/shadow"\n'
           makefile.write_text(source.replace(recipe, recipe + hook))
+
+          generator = Path(sys.argv[3])
+          original = generator.read_text()
+          dense = (
+              '[ -n "$PADDING" ] && dd if=/dev/zero of="$OUTPUT" bs=512 '
+              'seek="$ROOTFSOFFSET" conv=notrunc count="$ROOTFSSIZE"\n'
+              'dd if="$ROOTFSIMAGE" of="$OUTPUT" bs=512 seek="$ROOTFSOFFSET" conv=notrunc\n'
+          )
+          if original.count(dense) == 1:
+              # Sparse dd skips zero writes, so use it only when no data
+              # has been written into the destination root partition yet.
+              sparse = """if [ "$(stat -c %s "$OUTPUT")" -le "$((ROOTFSOFFSET * 512))" ]; then
+              [ -z "$PADDING" ] || truncate -s "$(((ROOTFSOFFSET + ROOTFSSIZE) * 512))" "$OUTPUT"
+              dd if="$ROOTFSIMAGE" of="$OUTPUT" bs=4M oflag=seek_bytes seek="$((ROOTFSOFFSET * 512))" conv=notrunc,sparse
+          else
+          """
+              fallback = "".join("    " + line for line in dense.splitlines(keepends=True))
+              generator.write_text(original.replace(dense, sparse + fallback + "fi\n"))
+              print("Enabled sparse writes for the x86 disk image")
+          else:
+              print("ImageBuilder disk generator has changed; using its default writes")
           PY
           make -C "$build_dir" image PROFILE=generic ROOTFS_PARTSIZE="$ROOTFS_MIB" \
             BIN_DIR="$RUNNER_TEMP/images"
