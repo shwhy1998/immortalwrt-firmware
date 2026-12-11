@@ -21,7 +21,6 @@ env:
   GH_REPO: ${{ github.repository }}
   UPSTREAM: https://downloads.immortalwrt.org/releases
   FIRST_VERSION: '25.12.2'
-  USTC_APK_MIRROR: https://mirrors.ustc.edu.cn/immortalwrt
 
 defaults:
   run:
@@ -53,7 +52,7 @@ jobs:
             cut -d '"' -f 2 | tr -d '/' | sort -Vu | tail -n 1)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$(printf '%s\n' "$FIRST_VERSION" "$version" | sort -V | tail -n 1)" == "$version" ]]
-          tag="v$version-rootfs-4g-r3"
+          tag="v$version-rootfs-4g-r2"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           # Read the release list so API errors fail the job instead of triggering a duplicate build.
@@ -110,8 +109,24 @@ jobs:
           profile="$build_dir/target/linux/x86/image/64.mk"
           sed -i '/^define Device\/generic$/a\  IMAGES := combined-efi.img\n  ARTIFACTS :=\n  KERNEL_INSTALL :=' "$profile"
           grep -qx '  IMAGES := combined-efi.img' "$profile"
-          rootfs_configuration="$RUNNER_TEMP/configure-rootfs.py"
-          cat > "$rootfs_configuration" <<'PY'
+          custom_files="$RUNNER_TEMP/firmware-files"
+          mkdir -p "$custom_files/etc/uci-defaults"
+          cat > "$custom_files/etc/uci-defaults/99-ustc-apk-mirror" <<'EOF'
+          #!/bin/sh
+          [ -z "$IPKG_INSTROOT" ] || exit 1
+
+          mirror='https://mirrors.ustc.edu.cn/immortalwrt'
+          feeds='/etc/apk/repositories.d/distfeeds.list'
+          uci -q get 'system.@imm_init[0]' >/dev/null ||
+              uci add system imm_init >/dev/null || exit 1
+          uci set "system.@imm_init[0].apk_mirror=$mirror" &&
+              uci commit system &&
+              sed -i \
+                  -e "s|https://downloads\.immortalwrt\.org|$mirror|g" \
+                  -e "s|https://mirrors\.vsean\.net/openwrt|$mirror|g" "$feeds"
+          EOF
+          hash_writer="$RUNNER_TEMP/set-root-password-hash.py"
+          cat > "$hash_writer" <<'PY'
           import os
           import sys
           from pathlib import Path
@@ -120,8 +135,7 @@ jobs:
           if not password_hash.startswith("$") or any(c in password_hash for c in ":\r\n"):
               sys.exit("Missing or invalid firmware root password hash")
 
-          root = Path(sys.argv[1])
-          shadow = root / "etc/shadow"
+          shadow = Path(sys.argv[1])
           lines = shadow.read_text(encoding="utf-8").splitlines(keepends=True)
           entries = [index for index, line in enumerate(lines) if line.startswith("root:")]
           if len(entries) != 1:
@@ -130,18 +144,8 @@ jobs:
           user, _, attributes = lines[index].split(":", 2)
           lines[index] = f"{user}:{password_hash}:{attributes}"
           shadow.write_text("".join(lines), encoding="utf-8")
-
-          feeds = root / "etc/apk/repositories.d/distfeeds.list"
-          mirror = os.environ["USTC_APK_MIRROR"]
-          text = feeds.read_text(encoding="utf-8")
-          for prefix in ("https://downloads.immortalwrt.org", "https://mirrors.vsean.net/openwrt"):
-              text = text.replace(prefix + "/", mirror + "/")
-          urls = [line for line in map(str.strip, text.splitlines()) if line and not line.startswith("#")]
-          if not urls or any(not url.startswith(mirror + "/") for url in urls):
-              sys.exit("Unexpected APK distribution feed in the image")
-          feeds.write_text(text, encoding="utf-8")
           PY
-          python3 - "$build_dir/Makefile" "$rootfs_configuration" <<'PY'
+          python3 - "$build_dir/Makefile" "$hash_writer" <<'PY'
           import shlex
           import sys
           from pathlib import Path
@@ -151,11 +155,11 @@ jobs:
           recipe = "\t$(call prepare_rootfs,$(TARGET_DIR),$(USER_FILES),$(DISABLED_SERVICES))\n"
           if source.count(recipe) != 1:
               sys.exit("ImageBuilder root filesystem preparation recipe has changed")
-          hook = f'\t@python3 {shlex.quote(sys.argv[2])} "$(TARGET_DIR)"\n'
+          hook = f'\t@python3 {shlex.quote(sys.argv[2])} "$(TARGET_DIR)/etc/shadow"\n'
           makefile.write_text(source.replace(recipe, recipe + hook))
           PY
           make -C "$build_dir" image PROFILE=generic ROOTFS_PARTSIZE="$ROOTFS_MIB" \
-            BIN_DIR="$RUNNER_TEMP/images"
+            FILES="$custom_files" BIN_DIR="$RUNNER_TEMP/images"
 
       - name: Verify and package the EFI image
         if: steps.version.outputs.build == 'true'
@@ -182,12 +186,8 @@ jobs:
           blocks=$(awk -F: '$1 == "Block count" {print $2 + 0}' <<< "$stats")
           block_size=$(awk -F: '$1 == "Block size" {print $2 + 0}' <<< "$stats")
           test "$((blocks * block_size))" -eq "$expected_bytes"
-          distfeeds=$(debugfs -R 'cat /etc/apk/repositories.d/distfeeds.list' "$rootfs" 2>/dev/null)
-          awk -v mirror="$USTC_APK_MIRROR/" '
-            NF && $1 !~ /^#/ { count++; if (index($1, mirror) != 1) invalid = 1 }
-            END { exit (!count || invalid) }
-          ' <<< "$distfeeds"
-          echo 'Confirmed USTC APK feeds in the image distfeeds.list'
+          mirror_script=$(debugfs -R 'cat /etc/uci-defaults/99-ustc-apk-mirror' "$rootfs" 2>/dev/null)
+          grep -Fq 'https://mirrors.ustc.edu.cn/immortalwrt' <<< "$mirror_script"
           image_root_hash=$(debugfs -R 'cat /etc/shadow' "$rootfs" 2>/dev/null |
             awk -F: '$1 == "root" { print $2 }')
           test -n "$FIRMWARE_ROOT_PASSWORD_HASH"
@@ -208,7 +208,7 @@ jobs:
           gh release create "$TAG" --target "$GITHUB_SHA" \
             --latest \
             --title "ImmortalWrt $VERSION x86-64 · 4 GiB ext4" \
-            --notes "基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 4096 MiB。编译时已写入中科大 APK 源和 root 密码哈希。解压 .img.gz 得到 .img。" \
+            --notes "基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 4096 MiB。镜像内已设置 root 密码哈希。解压 .img.gz 得到 .img。" \
             -- *.gz SHA256SUMS
 
   cleanup:
