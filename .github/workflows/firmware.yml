@@ -39,6 +39,7 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
+      published: ${{ steps.publish.outputs.published }}
     env:
       ROOTFS_MIB: 4096
     steps:
@@ -56,19 +57,26 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           # Read the release list so API errors fail the job instead of triggering a duplicate build.
-          existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
-            jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag and .draft == false) | .tag_name')
-          if [[ -n "$existing" ]]; then
+          published=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -c --arg tag "$tag" '.[] | select(.tag_name == $tag and .draft == false)')
+          if [[ -n "$published" ]]; then
+            image="immortalwrt-$version-x86-64-generic-ext4-combined-efi.img.gz"
+            jq -e --arg image "$image" '
+              [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $assets |
+              all([$image, "SHA256SUMS"][]; . as $name | $assets | index($name) != null)
+            ' <<< "$published" >/dev/null
             echo "Already published: $tag"
           fi
-          echo "existing=$existing" >> "$GITHUB_OUTPUT"
-          if [[ -z "$existing" || "$REBUILD" == true ]]; then
+          if [[ -z "$published" ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -z "$published" || "$REBUILD" == true ]]; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Restore and save the versioned build cache
         if: steps.version.outputs.build == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ${{ runner.temp }}/immortalwrt-imagebuilder-${{ steps.version.outputs.version }}-x86-64.Linux-x86_64.tar.zst
@@ -78,9 +86,18 @@ jobs:
       - name: Install ImageBuilder dependencies
         if: steps.version.outputs.build == 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential gawk gettext file rsync unzip zstd \
-            python3 libncurses-dev libelf-dev libssl-dev dosfstools mtools e2fsprogs fdisk
+          packages=(build-essential gawk gettext file rsync unzip zstd python3
+            libncurses-dev libelf-dev libssl-dev dosfstools mtools e2fsprogs fdisk pigz)
+          missing=()
+          for package in "${packages[@]}"; do
+            if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" != installed ]]; then
+              missing+=("$package")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
 
       - name: Build with the official ImageBuilder
         if: steps.version.outputs.build == 'true'
@@ -145,56 +162,69 @@ jobs:
           make -C "$build_dir" image PROFILE=generic ROOTFS_PARTSIZE="$ROOTFS_MIB" \
             BIN_DIR="$RUNNER_TEMP/images"
 
-      - name: Verify and package the EFI image
+      - name: Verify the EFI image
+        id: image
         if: steps.version.outputs.build == 'true'
         env:
           FIRMWARE_ROOT_PASSWORD_HASH: ${{ secrets.FIRMWARE_ROOT_PASSWORD_HASH }}
         run: |
-          mkdir "$RUNNER_TEMP/release"
           cd "$RUNNER_TEMP/images"
           expected_bytes=$((ROOTFS_MIB * 1024 * 1024))
           images=( *-generic-ext4-combined-efi.img )
           test "${#images[@]}" -eq 1
           test -f "${images[0]}"
           raw="$RUNNER_TEMP/images/${images[0]}"
-          rootfs="$RUNNER_TEMP/rootfs.ext4"
           layout=$(sfdisk --json "$raw")
           jq -e '.partitiontable.label == "gpt"' <<< "$layout"
           read -r start sectors sector_size < <(jq -r '
             .partitiontable | [.partitions[1].start, .partitions[1].size, .sectorsize] | @tsv
           ' <<< "$layout")
           test "$((sectors * sector_size))" -eq "$expected_bytes"
-          dd if="$raw" of="$rootfs" bs=4M iflag=skip_bytes,count_bytes \
-            skip="$((start * sector_size))" count="$expected_bytes" conv=sparse status=none
-          stats=$(dumpe2fs -h "$rootfs" 2>/dev/null)
+          offset=$((start * sector_size))
+          if rootfs=$(sudo losetup --find --show --read-only --offset "$offset" \
+              --sizelimit "$expected_bytes" "$raw"); then
+            trap 'sudo losetup --detach "$rootfs"' EXIT
+          else
+            echo "Loop devices unavailable; extracting a sparse copy for verification"
+            rootfs="$RUNNER_TEMP/rootfs.ext4"
+            dd if="$raw" of="$rootfs" bs=4M iflag=skip_bytes,count_bytes \
+              skip="$offset" count="$expected_bytes" conv=sparse status=none
+          fi
+          stats=$(sudo dumpe2fs -h "$rootfs" 2>/dev/null)
           blocks=$(awk -F: '$1 == "Block count" {print $2 + 0}' <<< "$stats")
           block_size=$(awk -F: '$1 == "Block size" {print $2 + 0}' <<< "$stats")
           test "$((blocks * block_size))" -eq "$expected_bytes"
-          image_root_hash=$(debugfs -R 'cat /etc/shadow' "$rootfs" 2>/dev/null |
+          image_root_hash=$(sudo debugfs -R 'cat /etc/shadow' "$rootfs" 2>/dev/null |
             awk -F: '$1 == "root" { print $2 }')
           test -n "$FIRMWARE_ROOT_PASSWORD_HASH"
           test "$image_root_hash" = "$FIRMWARE_ROOT_PASSWORD_HASH"
           echo 'Confirmed configured root password hash in image'
           echo "Confirmed GPT root partition and ext4: $expected_bytes bytes"
-          cd "$RUNNER_TEMP/release"
-          gzip -n -1c "$raw" > "${images[0]}.gz"
-          sha256sum -- *.gz > SHA256SUMS
+          echo "path=$raw" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
-        if: steps.version.outputs.build == 'true' && steps.version.outputs.existing == ''
+        id: publish
+        if: steps.version.outputs.publish == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
           TAG: ${{ steps.version.outputs.tag }}
+          IMAGE: ${{ steps.image.outputs.path }}
         run: |
+          mkdir "$RUNNER_TEMP/release"
           cd "$RUNNER_TEMP/release"
+          compressed="${IMAGE##*/}.gz"
+          pigz -n -1c "$IMAGE" > "$compressed"
+          sha256sum -- "$compressed" > SHA256SUMS
           gh release create "$TAG" --target "$GITHUB_SHA" \
             --latest \
             --title "ImmortalWrt $VERSION" \
             --notes "基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 4096 MiB。镜像内已设置 root 密码哈希。解压 .img.gz 得到 .img。" \
-            -- *.gz SHA256SUMS
+            -- "$compressed" SHA256SUMS
+          echo 'published=true' >> "$GITHUB_OUTPUT"
 
   cleanup:
     needs: firmware
+    if: github.event_name == 'schedule' || needs.firmware.outputs.published == 'true'
     runs-on: ubuntu-24.04
     permissions:
       actions: write
