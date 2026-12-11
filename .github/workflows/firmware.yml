@@ -12,6 +12,10 @@ on:
         description: 'Rebuild and verify the latest version without replacing an existing release.'
         type: boolean
         default: false
+      stage_replacement:
+        description: 'Build a complete draft replacement for the latest published release.'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -47,6 +51,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REBUILD: ${{ inputs.rebuild }}
+          STAGE_REPLACEMENT: ${{ inputs.stage_replacement }}
         run: |
           index=$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 "$UPSTREAM/")
           version=$(grep -oE 'href="[0-9]+\.[0-9]+\.[0-9]+/"' <<< "$index" |
@@ -75,8 +80,10 @@ jobs:
           fi
           if [[ -z "$published" ]]; then
             echo "publish=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$STAGE_REPLACEMENT" == true ]]; then
+            echo "stage=true" >> "$GITHUB_OUTPUT"
           fi
-          if [[ -z "$published" || "$REBUILD" == true ]]; then
+          if [[ -z "$published" || "$REBUILD" == true || "$STAGE_REPLACEMENT" == true ]]; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -241,14 +248,15 @@ jobs:
           echo "Confirmed GPT root partition and ext4: $expected_bytes bytes"
           echo "path=$raw" >> "$GITHUB_OUTPUT"
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release or stage its replacement
         id: publish
-        if: steps.version.outputs.publish == 'true'
+        if: steps.version.outputs.publish == 'true' || steps.version.outputs.stage == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
           TAG: ${{ steps.version.outputs.tag }}
           DRAFT_ID: ${{ steps.version.outputs.draft_id }}
+          STAGE_REPLACEMENT: ${{ steps.version.outputs.stage }}
           IMAGE: ${{ steps.image.outputs.path }}
         run: |
           mkdir "$RUNNER_TEMP/release"
@@ -262,6 +270,13 @@ jobs:
             echo '::error::main changed during the build. Run the workflow from the latest main commit.'
             exit 1
           fi
+          notes="基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 4096 MiB。镜像内已设置 root 密码哈希。解压 .img.gz 得到 .img。"
+          if [[ "$STAGE_REPLACEMENT" == true ]]; then
+            gh release create "staging-$TAG-$GITHUB_RUN_ID" --target "$GITHUB_SHA" \
+              --draft --title "ImmortalWrt $VERSION" --notes "$notes" \
+              -- "$compressed" SHA256SUMS
+            exit 0
+          fi
           if [[ -n "$DRAFT_ID" ]]; then
             gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT_ID" \
               --raw-field "target_commitish=$GITHUB_SHA" >/dev/null
@@ -271,7 +286,7 @@ jobs:
             gh release create "$TAG" --target "$GITHUB_SHA" \
               --latest \
               --title "ImmortalWrt $VERSION" \
-              --notes "基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 4096 MiB。镜像内已设置 root 密码哈希。解压 .img.gz 得到 .img。" \
+              --notes "$notes" \
               -- "$compressed" SHA256SUMS
           fi
           echo 'published=true' >> "$GITHUB_OUTPUT"
