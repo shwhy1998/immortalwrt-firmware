@@ -17,7 +17,6 @@ permissions:
   contents: read
 
 env:
-  GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
   UPSTREAM: https://downloads.immortalwrt.org/releases
   FIRST_VERSION: '25.12.2'
@@ -46,9 +45,10 @@ jobs:
       - name: Select the latest stable version
         id: version
         env:
+          GH_TOKEN: ${{ github.token }}
           REBUILD: ${{ inputs.rebuild }}
         run: |
-          index=$(curl -fsSL --retry 3 "$UPSTREAM/")
+          index=$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 "$UPSTREAM/")
           version=$(grep -oE 'href="[0-9]+\.[0-9]+\.[0-9]+/"' <<< "$index" |
             cut -d '"' -f 2 | tr -d '/' | sort -Vu | tail -n 1)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -56,15 +56,21 @@ jobs:
           tag="$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          # Read the release list so API errors fail the job instead of triggering a duplicate build.
-          published=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
-            jq -c --arg tag "$tag" '.[] | select(.tag_name == $tag and .draft == false)')
+          # A failed upload may leave a draft. Keep its ID so the next run can resume it.
+          release=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -c --arg tag "$tag" '.[] | select(.tag_name == $tag)')
+          published=$(jq -c 'select(.draft == false)' <<< "$release")
+          draft_id=$(jq -r 'select(.draft == true) | .id' <<< "$release")
+          echo "draft_id=$draft_id" >> "$GITHUB_OUTPUT"
           if [[ -n "$published" ]]; then
             image="immortalwrt-$version-x86-64-generic-ext4-combined-efi.img.gz"
-            jq -e --arg image "$image" '
+            if ! jq -e --arg image "$image" '
               [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $assets |
               all([$image, "SHA256SUMS"][]; . as $name | $assets | index($name) != null)
-            ' <<< "$published" >/dev/null
+            ' <<< "$published" >/dev/null; then
+              echo "::error::Published release $tag is missing its image or checksum."
+              exit 1
+            fi
             echo "Already published: $tag"
           fi
           if [[ -z "$published" ]]; then
@@ -87,7 +93,7 @@ jobs:
         if: steps.version.outputs.build == 'true'
         run: |
           packages=(build-essential gawk gettext file rsync unzip zstd python3
-            libncurses-dev libelf-dev libssl-dev dosfstools mtools e2fsprogs fdisk pigz)
+            libncurses-dev libelf-dev libssl-dev dosfstools mtools e2fsprogs fdisk gdisk pigz)
           missing=()
           for package in "${packages[@]}"; do
             if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" != installed ]]; then
@@ -108,11 +114,11 @@ jobs:
           source_url="$UPSTREAM/$VERSION/targets/x86/64"
           archive="immortalwrt-imagebuilder-$VERSION-x86-64.Linux-x86_64.tar.zst"
           cd "$RUNNER_TEMP"
-          curl -fsSLO --retry 3 "$source_url/sha256sums"
+          curl -fsSLO --retry 3 --connect-timeout 15 --max-time 90 "$source_url/sha256sums"
           awk -v name="$archive" '$2 == name || $2 == "*" name' sha256sums |
             tee imagebuilder.sha256
           if [[ ! -f "$archive" ]] || ! sha256sum --check --strict imagebuilder.sha256; then
-            curl -fsSLO --retry 3 "$source_url/$archive"
+            curl -fsSLO --retry 3 --connect-timeout 15 --max-time 300 "$source_url/$archive"
             sha256sum --check --strict imagebuilder.sha256
           fi
           tar --zstd -xf "$archive"
@@ -176,9 +182,21 @@ jobs:
           raw="$RUNNER_TEMP/images/${images[0]}"
           layout=$(sfdisk --json "$raw")
           jq -e '.partitiontable.label == "gpt"' <<< "$layout"
+          # Some ImageBuilder versions produce a usable primary GPT but omit the
+          # backup table. Normalize it before validation and packaging.
+          sgdisk --move-second-header "$raw"
+          gpt_check=$(sgdisk --verify "$raw")
+          printf '%s\n' "$gpt_check"
+          grep -Fq 'No problems found.' <<< "$gpt_check"
+          normalized_layout=$(sfdisk --json "$raw")
+          fields='.partitiontable | {id, sectorsize, partitions}'
+          test "$(jq -Sc "$fields" <<< "$layout")" = "$(jq -Sc "$fields" <<< "$normalized_layout")"
+          echo 'Confirmed primary and backup GPT; partition geometry and UUIDs preserved'
+          boot_start=$(jq -er '.partitiontable.partitions[0].start' <<< "$layout")
           read -r start sectors sector_size < <(jq -r '
             .partitiontable | [.partitions[1].start, .partitions[1].size, .sectorsize] | @tsv
           ' <<< "$layout")
+          mdir -i "$raw@@$((boot_start * sector_size))" ::/EFI/BOOT/BOOTX64.EFI
           test "$((sectors * sector_size))" -eq "$expected_bytes"
           offset=$((start * sector_size))
           if rootfs=$(sudo losetup --find --show --read-only --offset "$offset" \
@@ -206,8 +224,10 @@ jobs:
         id: publish
         if: steps.version.outputs.publish == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
           TAG: ${{ steps.version.outputs.tag }}
+          DRAFT_ID: ${{ steps.version.outputs.draft_id }}
           IMAGE: ${{ steps.image.outputs.path }}
         run: |
           mkdir "$RUNNER_TEMP/release"
@@ -215,11 +235,24 @@ jobs:
           compressed="${IMAGE##*/}.gz"
           pigz -n -1c "$IMAGE" > "$compressed"
           sha256sum -- "$compressed" > SHA256SUMS
-          gh release create "$TAG" --target "$GITHUB_SHA" \
-            --latest \
-            --title "ImmortalWrt $VERSION" \
-            --notes "基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 4096 MiB。镜像内已设置 root 密码哈希。解压 .img.gz 得到 .img。" \
-            -- "$compressed" SHA256SUMS
+          # A stale workflow revision can cause the release API to reject a new tag.
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo '::error::main changed during the build. Run the workflow from the latest main commit.'
+            exit 1
+          fi
+          if [[ -n "$DRAFT_ID" ]]; then
+            gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT_ID" \
+              --raw-field "target_commitish=$GITHUB_SHA" >/dev/null
+            gh release upload "$TAG" --clobber -- "$compressed" SHA256SUMS
+            gh release edit "$TAG" --draft=false --latest
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" \
+              --latest \
+              --title "ImmortalWrt $VERSION" \
+              --notes "基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 4096 MiB。镜像内已设置 root 密码哈希。解压 .img.gz 得到 .img。" \
+              -- "$compressed" SHA256SUMS
+          fi
           echo 'published=true' >> "$GITHUB_OUTPUT"
 
   cleanup:
@@ -230,6 +263,7 @@ jobs:
       actions: write
       contents: write
     env:
+      GH_TOKEN: ${{ github.token }}
       LATEST_TAG: ${{ needs.firmware.outputs.tag }}
       LATEST_VERSION: ${{ needs.firmware.outputs.version }}
     steps:
