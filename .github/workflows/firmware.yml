@@ -1,0 +1,369 @@
+name: Build ImmortalWrt x86-64
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/firmware.yml']
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: 'Rebuild and verify the latest version without replacing an existing release.'
+        type: boolean
+        default: false
+      stage_replacement:
+        description: 'Build a complete draft replacement for the latest published release.'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  GH_REPO: ${{ github.repository }}
+  UPSTREAM: https://downloads.immortalwrt.org/releases
+  FIRST_VERSION: '25.12.2'
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: immortalwrt-release
+  cancel-in-progress: false
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      published: ${{ steps.publish.outputs.published }}
+    env:
+      ROOTFS_MIB: 4096
+    steps:
+      - name: Select the latest stable version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REBUILD: ${{ inputs.rebuild }}
+          STAGE_REPLACEMENT: ${{ inputs.stage_replacement }}
+        run: |
+          index=$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 "$UPSTREAM/")
+          version=$(grep -oE 'href="[0-9]+\.[0-9]+\.[0-9]+/"' <<< "$index" |
+            cut -d '"' -f 2 | tr -d '/' | sort -Vu | tail -n 1)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$(printf '%s\n' "$FIRST_VERSION" "$version" | sort -V | tail -n 1)" == "$version" ]]
+          tag="$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # A failed upload may leave a draft. Keep its ID so the next run can resume it.
+          release=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -c --arg tag "$tag" '.[] | select(.tag_name == $tag)')
+          published=$(jq -c 'select(.draft == false)' <<< "$release")
+          draft_id=$(jq -r 'select(.draft == true) | .id' <<< "$release")
+          echo "draft_id=$draft_id" >> "$GITHUB_OUTPUT"
+          if [[ -n "$published" ]]; then
+            image="immortalwrt-$version-x86-64-generic-ext4-combined-efi.img.gz"
+            if ! jq -e --arg image "$image" '
+              [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $assets |
+              all([$image, "SHA256SUMS"][]; . as $name | $assets | index($name) != null)
+            ' <<< "$published" >/dev/null; then
+              echo "::error::Published release $tag is missing its image or checksum."
+              exit 1
+            fi
+            echo "Already published: $tag"
+          fi
+          if [[ -z "$published" ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$STAGE_REPLACEMENT" == true ]]; then
+            echo "stage=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -z "$published" || "$REBUILD" == true || "$STAGE_REPLACEMENT" == true ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore and save the versioned build cache
+        if: steps.version.outputs.build == 'true'
+        uses: actions/cache@v5
+        with:
+          path: |
+            ${{ runner.temp }}/immortalwrt-imagebuilder-${{ steps.version.outputs.version }}-x86-64.Linux-x86_64.tar.zst
+            ${{ runner.temp }}/immortalwrt-imagebuilder-${{ steps.version.outputs.version }}-x86-64.Linux-x86_64/dl
+          key: immortalwrt-imagebuilder-ubuntu24-x86_64-${{ steps.version.outputs.version }}-v1
+
+      - name: Install ImageBuilder dependencies
+        if: steps.version.outputs.build == 'true'
+        run: |
+          packages=(build-essential gawk gettext file rsync unzip zstd python3
+            libncurses-dev libelf-dev libssl-dev dosfstools mtools e2fsprogs fdisk gdisk pigz)
+          missing=()
+          for package in "${packages[@]}"; do
+            if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" != installed ]]; then
+              missing+=("$package")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
+
+      - name: Build with the official ImageBuilder
+        if: steps.version.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          FIRMWARE_ROOT_PASSWORD_HASH: ${{ secrets.FIRMWARE_ROOT_PASSWORD_HASH }}
+        run: |
+          source_url="$UPSTREAM/$VERSION/targets/x86/64"
+          archive="immortalwrt-imagebuilder-$VERSION-x86-64.Linux-x86_64.tar.zst"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO --retry 3 --connect-timeout 15 --max-time 90 "$source_url/sha256sums"
+          awk -v name="$archive" '$2 == name || $2 == "*" name' sha256sums |
+            tee imagebuilder.sha256
+          if [[ ! -f "$archive" ]] || ! sha256sum --check --strict imagebuilder.sha256; then
+            curl -fsSLO --retry 3 --connect-timeout 15 --max-time 300 "$source_url/$archive"
+            sha256sum --check --strict imagebuilder.sha256
+          fi
+          tar --zstd -xf "$archive"
+          build_dir="${archive%.tar.zst}"
+          config="$build_dir/.config"
+          sed -i -E 's/^CONFIG_(TARGET_ROOTFS_SQUASHFS|TARGET_ROOTFS_TARGZ|TARGET_IMAGES_GZIP|GRUB_IMAGES|ISO_IMAGES|QCOW2_IMAGES|VDI_IMAGES|VMDK_IMAGES|VHDX_IMAGES)=y$/# CONFIG_\1 is not set/' "$config"
+          grep -qx 'CONFIG_TARGET_ROOTFS_EXT4FS=y' "$config"
+          grep -qx 'CONFIG_GRUB_EFI_IMAGES=y' "$config"
+          # The generic profile normally also builds a standalone rootfs
+          # and exports the kernel. Request only the combined EFI disk image.
+          profile="$build_dir/target/linux/x86/image/64.mk"
+          sed -i '/^define Device\/generic$/a\  IMAGES := combined-efi.img\n  ARTIFACTS :=\n  KERNEL_INSTALL :=' "$profile"
+          grep -qx '  IMAGES := combined-efi.img' "$profile"
+          hash_writer="$RUNNER_TEMP/set-root-password-hash.py"
+          cat > "$hash_writer" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          password_hash = os.environ.get("FIRMWARE_ROOT_PASSWORD_HASH", "")
+          if not password_hash.startswith("$") or any(c in password_hash for c in ":\r\n"):
+              sys.exit("Missing or invalid firmware root password hash")
+
+          shadow = Path(sys.argv[1])
+          lines = shadow.read_text(encoding="utf-8").splitlines(keepends=True)
+          entries = [index for index, line in enumerate(lines) if line.startswith("root:")]
+          if len(entries) != 1:
+              sys.exit("Expected exactly one root entry in the image shadow file")
+          index = entries[0]
+          user, _, attributes = lines[index].split(":", 2)
+          lines[index] = f"{user}:{password_hash}:{attributes}"
+          shadow.write_text("".join(lines), encoding="utf-8")
+          PY
+          python3 - "$build_dir/Makefile" "$hash_writer" "$build_dir/scripts/gen_image_generic.sh" <<'PY'
+          import shlex
+          import sys
+          from pathlib import Path
+
+          makefile = Path(sys.argv[1])
+          source = makefile.read_text()
+          recipe = "\t$(call prepare_rootfs,$(TARGET_DIR),$(USER_FILES),$(DISABLED_SERVICES))\n"
+          if source.count(recipe) != 1:
+              sys.exit("ImageBuilder root filesystem preparation recipe has changed")
+          hook = f'\t@python3 {shlex.quote(sys.argv[2])} "$(TARGET_DIR)/etc/shadow"\n'
+          makefile.write_text(source.replace(recipe, recipe + hook))
+
+          generator = Path(sys.argv[3])
+          original = generator.read_text()
+          dense = (
+              '[ -n "$PADDING" ] && dd if=/dev/zero of="$OUTPUT" bs=512 '
+              'seek="$ROOTFSOFFSET" conv=notrunc count="$ROOTFSSIZE"\n'
+              'dd if="$ROOTFSIMAGE" of="$OUTPUT" bs=512 seek="$ROOTFSOFFSET" conv=notrunc\n'
+          )
+          if original.count(dense) == 1:
+              # Sparse dd skips zero writes, so use it only when no data
+              # has been written into the destination root partition yet.
+              sparse = """if [ "$(stat -c %s "$OUTPUT")" -le "$((ROOTFSOFFSET * 512))" ]; then
+              [ -z "$PADDING" ] || truncate -s "$(((ROOTFSOFFSET + ROOTFSSIZE) * 512))" "$OUTPUT"
+              dd if="$ROOTFSIMAGE" of="$OUTPUT" bs=4M oflag=seek_bytes seek="$((ROOTFSOFFSET * 512))" conv=notrunc,sparse
+          else
+          """
+              fallback = "".join("    " + line for line in dense.splitlines(keepends=True))
+              generator.write_text(original.replace(dense, sparse + fallback + "fi\n"))
+              print("Enabled sparse writes for the x86 disk image")
+          else:
+              print("ImageBuilder disk generator has changed; using its default writes")
+          PY
+          files_dir="$RUNNER_TEMP/files"
+          rm -rf "$files_dir"
+          mkdir -p "$files_dir/etc/apk/keys" "$files_dir/etc/apk/repositories.d"
+          cat > "$files_dir/etc/apk/keys/shwhy1998-feed.pem" <<'PEM'
+          -----BEGIN PUBLIC KEY-----
+          MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXVEDcKTU6Eov26zquN/UPQGP4BfP
+          6LhagwDR4tmAEcHILxlJp5CxIsnKbePtMH8hjqUKxSw0lSjpDA63RaVKow==
+          -----END PUBLIC KEY-----
+          PEM
+          chmod 644 "$files_dir/etc/apk/keys/shwhy1998-feed.pem"
+          cat > "$files_dir/etc/apk/repositories.d/customfeeds.list" <<'EOF'
+          # add your custom package feeds here
+          https://shwhy1998.github.io/openwrt-feed/x86_64/packages.adb
+          EOF
+          chmod 644 "$files_dir/etc/apk/repositories.d/customfeeds.list"
+          make -C "$build_dir" image PROFILE=generic ROOTFS_PARTSIZE="$ROOTFS_MIB" \
+            PACKAGES="zoneinfo-core zoneinfo-asia" \
+            FILES="$files_dir" \
+            BIN_DIR="$RUNNER_TEMP/images"
+
+      - name: Verify the EFI image
+        id: image
+        if: steps.version.outputs.build == 'true'
+        env:
+          FIRMWARE_ROOT_PASSWORD_HASH: ${{ secrets.FIRMWARE_ROOT_PASSWORD_HASH }}
+        run: |
+          cd "$RUNNER_TEMP/images"
+          expected_bytes=$((ROOTFS_MIB * 1024 * 1024))
+          images=( *-generic-ext4-combined-efi.img )
+          test "${#images[@]}" -eq 1
+          test -f "${images[0]}"
+          raw="$RUNNER_TEMP/images/${images[0]}"
+          layout=$(sfdisk --json "$raw")
+          jq -e '.partitiontable.label == "gpt"' <<< "$layout"
+          # Some ImageBuilder versions produce a usable primary GPT but omit the
+          # backup table. Normalize it before validation and packaging.
+          sgdisk --move-second-header "$raw"
+          gpt_check=$(sgdisk --verify "$raw")
+          printf '%s\n' "$gpt_check"
+          grep -Fq 'No problems found.' <<< "$gpt_check"
+          normalized_layout=$(sfdisk --json "$raw")
+          fields='.partitiontable | {id, sectorsize, partitions}'
+          test "$(jq -Sc "$fields" <<< "$layout")" = "$(jq -Sc "$fields" <<< "$normalized_layout")"
+          echo 'Confirmed primary and backup GPT; partition geometry and UUIDs preserved'
+          boot_start=$(jq -er '.partitiontable.partitions[0].start' <<< "$layout")
+          read -r start sectors sector_size < <(jq -r '
+            .partitiontable | [.partitions[1].start, .partitions[1].size, .sectorsize] | @tsv
+          ' <<< "$layout")
+          mdir -i "$raw@@$((boot_start * sector_size))" ::/EFI/BOOT/BOOTX64.EFI
+          test "$((sectors * sector_size))" -eq "$expected_bytes"
+          offset=$((start * sector_size))
+          if rootfs=$(sudo losetup --find --show --read-only --offset "$offset" \
+              --sizelimit "$expected_bytes" "$raw"); then
+            trap 'sudo losetup --detach "$rootfs"' EXIT
+          else
+            echo "Loop devices unavailable; extracting a sparse copy for verification"
+            rootfs="$RUNNER_TEMP/rootfs.ext4"
+            dd if="$raw" of="$rootfs" bs=4M iflag=skip_bytes,count_bytes \
+              skip="$offset" count="$expected_bytes" conv=sparse status=none
+          fi
+          stats=$(sudo dumpe2fs -h "$rootfs" 2>/dev/null)
+          blocks=$(awk -F: '$1 == "Block count" {print $2 + 0}' <<< "$stats")
+          block_size=$(awk -F: '$1 == "Block size" {print $2 + 0}' <<< "$stats")
+          test "$((blocks * block_size))" -eq "$expected_bytes"
+          image_root_hash=$(sudo debugfs -R 'cat /etc/shadow' "$rootfs" 2>/dev/null |
+            awk -F: '$1 == "root" { print $2 }')
+          test -n "$FIRMWARE_ROOT_PASSWORD_HASH"
+          test "$image_root_hash" = "$FIRMWARE_ROOT_PASSWORD_HASH"
+          echo 'Confirmed configured root password hash in image'
+          sudo debugfs -R 'cat /etc/apk/keys/shwhy1998-feed.pem' "$rootfs" 2>/dev/null |
+            grep -Fq 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXVEDcKTU6Eov26zquN/UPQGP4BfP'
+          sudo debugfs -R 'cat /etc/apk/repositories.d/customfeeds.list' "$rootfs" 2>/dev/null |
+            grep -Fxq 'https://shwhy1998.github.io/openwrt-feed/x86_64/packages.adb'
+          echo 'Confirmed pre-baked shwhy1998 openwrt-feed key and repository in image'
+          sudo debugfs -R 'stat /usr/share/zoneinfo/Asia/Shanghai' "$rootfs" 2>/dev/null |
+            grep -Fq 'Type: regular'
+          echo 'Confirmed pre-baked zoneinfo-core and zoneinfo-asia in image'
+          echo "Confirmed GPT root partition and ext4: $expected_bytes bytes"
+          echo "path=$raw" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release or stage its replacement
+        id: publish
+        if: steps.version.outputs.publish == 'true' || steps.version.outputs.stage == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          DRAFT_ID: ${{ steps.version.outputs.draft_id }}
+          STAGE_REPLACEMENT: ${{ steps.version.outputs.stage }}
+          IMAGE: ${{ steps.image.outputs.path }}
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          compressed="${IMAGE##*/}.gz"
+          pigz -n -1c "$IMAGE" > "$compressed"
+          sha256sum -- "$compressed" > SHA256SUMS
+          # A stale workflow revision can cause the release API to reject a new tag.
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo '::error::main changed during the build. Run the workflow from the latest main commit.'
+            exit 1
+          fi
+          notes="基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 4096 MiB。镜像内已设置 root 密码哈希。解压 .img.gz 得到 .img。"
+          if [[ "$STAGE_REPLACEMENT" == true ]]; then
+            gh release create "staging-$TAG-$GITHUB_RUN_ID" --target "$GITHUB_SHA" \
+              --draft --title "ImmortalWrt $VERSION" --notes "$notes" \
+              -- "$compressed" SHA256SUMS
+            exit 0
+          fi
+          if [[ -n "$DRAFT_ID" ]]; then
+            gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT_ID" \
+              --raw-field "target_commitish=$GITHUB_SHA" >/dev/null
+            gh release upload "$TAG" --clobber -- "$compressed" SHA256SUMS
+            gh release edit "$TAG" --draft=false --latest
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" \
+              --latest \
+              --title "ImmortalWrt $VERSION" \
+              --notes "$notes" \
+              -- "$compressed" SHA256SUMS
+          fi
+          echo 'published=true' >> "$GITHUB_OUTPUT"
+
+  cleanup:
+    needs: firmware
+    if: github.event_name == 'schedule' || needs.firmware.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LATEST_TAG: ${{ needs.firmware.outputs.tag }}
+      LATEST_VERSION: ${{ needs.firmware.outputs.version }}
+    steps:
+      - name: Clean older caches and releases
+        run: |
+          stale() {
+            local field="$1" pattern="$2" retained="$3"
+            jq -r --arg field "$field" --arg pattern "$pattern" --argjson retained "$retained" '
+              .[] | . as $entry | .[$field] | capture($pattern) as $match |
+              select(($retained | index($match.version)) == null) |
+              if $field == "tag_name" then $entry.tag_name else $entry.id end
+            '
+          }
+
+          release_pattern='^(?<version>[0-9]+\.[0-9]+\.[0-9]+)$'
+          releases=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq '[.[][] | select(.draft == false and .prerelease == false)]')
+          jq -e --arg tag "$LATEST_TAG" '
+            any(.[]; .tag_name == $tag)
+          ' <<< "$releases" >/dev/null
+          cache_versions=$(jq -cn --arg version "$LATEST_VERSION" '[$version]')
+          caches=$(gh api --paginate --slurp "repos/$GH_REPO/actions/caches?per_page=100" |
+            jq '[.[].actions_caches[]]')
+          old_caches=$(stale key '^immortalwrt-imagebuilder-ubuntu24-x86_64-(?<version>[0-9]+\.[0-9]+\.[0-9]+)-v[0-9]+$' "$cache_versions" <<< "$caches")
+          echo "Retaining ImageBuilder cache for $LATEST_VERSION"
+          for id in $old_caches; do
+            gh api --method DELETE "repos/$GH_REPO/actions/caches/$id"
+          done
+
+          if [[ "$GITHUB_EVENT_NAME" != schedule ]]; then
+            exit 0
+          fi
+
+          retained=$(jq -c --arg pattern "$release_pattern" '
+            [.[].tag_name | capture($pattern) | .version] |
+            unique | sort_by(split(".") | map(tonumber)) | .[-3:]
+          ' <<< "$releases")
+          echo "Retaining published versions: $retained"
+          old_tags=$(stale tag_name "$release_pattern" "$retained" <<< "$releases")
+          for tag in $old_tags; do
+            gh release delete "$tag" --cleanup-tag --yes
+          done
