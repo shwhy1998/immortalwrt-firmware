@@ -8,7 +8,6 @@
 
 - **全新安装**可解压得到 `.img`，再写入目标磁盘。
 - **系统升级**可在 LuCI 的「备份与更新」直接上传 `.img.gz`，按需选择保留配置。
-- **内置签名软件源**：镜像已预置 `/etc/apk/keys/shwhy1998-feed.pem` 与 `/etc/apk/repositories.d/customfeeds.list`（指向 `https://shwhy1998.github.io/openwrt-feed/x86_64/packages.adb`），刷机后可直接通过 `apk update && apk add luci-app-dnslab luci-app-proxylab` 安装或更新插件。
 - **内置时区数据库**：镜像已预装 `zoneinfo-core` 与 `zoneinfo-asia`，配合系统时区设置自动生成 `/tmp/localtime`，确保 `sing-box`、`AdGuardHome` 等 Go 程序日志与定时任务使用本地时区而非 UTC。
 
 ## 版本更新
