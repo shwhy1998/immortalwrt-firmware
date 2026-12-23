@@ -193,24 +193,8 @@ jobs:
           else:
               print("ImageBuilder disk generator has changed; using its default writes")
           PY
-          files_dir="$RUNNER_TEMP/files"
-          rm -rf "$files_dir"
-          mkdir -p "$files_dir/etc/apk/keys" "$files_dir/etc/apk/repositories.d"
-          cat > "$files_dir/etc/apk/keys/shwhy1998-feed.pem" <<'PEM'
-          -----BEGIN PUBLIC KEY-----
-          MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXVEDcKTU6Eov26zquN/UPQGP4BfP
-          6LhagwDR4tmAEcHILxlJp5CxIsnKbePtMH8hjqUKxSw0lSjpDA63RaVKow==
-          -----END PUBLIC KEY-----
-          PEM
-          chmod 644 "$files_dir/etc/apk/keys/shwhy1998-feed.pem"
-          cat > "$files_dir/etc/apk/repositories.d/customfeeds.list" <<'EOF'
-          # add your custom package feeds here
-          https://shwhy1998.github.io/openwrt-feed/x86_64/packages.adb
-          EOF
-          chmod 644 "$files_dir/etc/apk/repositories.d/customfeeds.list"
           make -C "$build_dir" image PROFILE=generic ROOTFS_PARTSIZE="$ROOTFS_MIB" \
             PACKAGES="zoneinfo-core zoneinfo-asia" \
-            FILES="$files_dir" \
             BIN_DIR="$RUNNER_TEMP/images"
 
       - name: Verify the EFI image
@@ -262,11 +246,6 @@ jobs:
           test -n "$FIRMWARE_ROOT_PASSWORD_HASH"
           test "$image_root_hash" = "$FIRMWARE_ROOT_PASSWORD_HASH"
           echo 'Confirmed configured root password hash in image'
-          sudo debugfs -R 'cat /etc/apk/keys/shwhy1998-feed.pem' "$rootfs" 2>/dev/null |
-            grep -Fq 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXVEDcKTU6Eov26zquN/UPQGP4BfP'
-          sudo debugfs -R 'cat /etc/apk/repositories.d/customfeeds.list' "$rootfs" 2>/dev/null |
-            grep -Fxq 'https://shwhy1998.github.io/openwrt-feed/x86_64/packages.adb'
-          echo 'Confirmed pre-baked shwhy1998 openwrt-feed key and repository in image'
           sudo debugfs -R 'stat /usr/share/zoneinfo/Asia/Shanghai' "$rootfs" 2>/dev/null |
             grep -Fq 'Type: regular'
           echo 'Confirmed pre-baked zoneinfo-core and zoneinfo-asia in image'
