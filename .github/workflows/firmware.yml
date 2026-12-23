@@ -44,7 +44,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       published: ${{ steps.publish.outputs.published }}
     env:
-      ROOTFS_MIB: 4096
+      ROOTFS_MIB: 2560
     steps:
       - name: Select the latest stable version
         id: version
@@ -274,7 +274,7 @@ jobs:
             echo '::error::main changed during the build. Run the workflow from the latest main commit.'
             exit 1
           fi
-          notes="基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 4096 MiB。镜像内已设置 root 密码哈希。解压 .img.gz 得到 .img。"
+          notes="基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 ${ROOTFS_MIB} MiB。镜像内已设置 root 密码哈希。解压 .img.gz 得到 .img。"
           if [[ "$STAGE_REPLACEMENT" == true ]]; then
             gh release create "staging-$TAG-$GITHUB_RUN_ID" --target "$GITHUB_SHA" \
               --draft --title "ImmortalWrt $VERSION" --notes "$notes" \

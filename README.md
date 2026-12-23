@@ -1,6 +1,6 @@
 # ImmortalWrt Firmware
 
-基于 [ImmortalWrt 官方 ImageBuilder](https://downloads.immortalwrt.org/releases/) 构建的 x86_64 固件，适用于 UEFI 启动的软路由和虚拟机。镜像采用 ext4，根分区为 4 GiB（4096 MiB）。
+基于 [ImmortalWrt 官方 ImageBuilder](https://downloads.immortalwrt.org/releases/) 构建的 x86_64 固件，适用于 UEFI 启动的软路由和虚拟机。镜像采用 ext4，根分区为 2.5 GiB（2560 MiB）。
 
 ## 下载和使用
 
