@@ -27,6 +27,7 @@
 
 | 用途 | 软件包 |
 |---|---|
+| HTTPS 与证书 | `apk-openssl`、`luci-ssl-openssl`（含 `libustream-openssl`）、`ca-bundle`、`ca-certificates` |
 | DNS 与 DHCP | `dnsmasq-full` 替代 `dnsmasq` |
 | VMware 与网络 | `open-vm-tools`、`kmod-vmxnet3`、`kmod-tun`、`kmod-nft-tproxy`、`kmod-nft-socket` |
 | 动态域名与证书 | `luci-app-ddns`、`ddns-scripts-dnspod-v3`、`luci-app-acme`、`acme-acmesh-dnsapi` |

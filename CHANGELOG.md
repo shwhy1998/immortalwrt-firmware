@@ -1,5 +1,15 @@
 # 更新记录
 
+## OpenWrt 25.12.7 · 2026-12-26 OpenSSL 版
+
+### 新增
+
+- 保留 `ca-bundle`，增加 `ca-certificates`，同时校验合并证书文件与独立根证书。
+
+### 修改
+
+- APK 和 LuCI 的 libustream 改用 OpenSSL 后端。
+
 ## OpenWrt 25.12.7 · 2026-12-26 重构建
 
 ### 修改
