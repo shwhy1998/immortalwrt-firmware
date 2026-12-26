@@ -12,7 +12,7 @@
 
 ## 安装
 
-1. 在 [Releases](https://github.com/shwhy1998/openwrt-firmware/releases) 选择 `openwrt-<版本号>`，下载同一版本的 `.img.gz` 和 `SHA256SUMS`。纯数字标签保留给旧版 ImmortalWrt。
+1. 在 [Releases](https://github.com/shwhy1998/openwrt-firmware/releases) 选择 `openwrt-<版本号>`，下载同一版本的 `.img.gz` 和 `SHA256SUMS`。
 2. 在下载目录运行 `sha256sum -c SHA256SUMS`。Windows PowerShell 可用 `Get-FileHash .\*.img.gz -Algorithm SHA256` 与校验文件对照。
 3. 备份目标磁盘，解压取得 `.img` 后写入目标磁盘并以 UEFI 启动。虚拟机可将原始镜像转换成虚拟磁盘格式后挂载。写盘会覆盖磁盘上的数据。
 4. 全新安装默认从 LAN 访问 [LuCI](https://192.168.1.1/)。从 ImmortalWrt 迁移建议全新安装，按需迁移配置。
@@ -20,7 +20,7 @@
 ## 本地化
 
 - 全新安装后，LuCI 默认使用简体中文，包含基础界面、防火墙、软件包管理器及下表所列 LuCI 应用的翻译。
-- 首次启动通过 UCI 设置上海时区（Asia/Shanghai，UTC+8），使用 ntp.aliyun.com、ntp.tencent.com 和 cn.pool.ntp.org 校时。保留旧配置升级时请核对实际设置。
+- 构建时直接写入 `/etc/config/luci` 的语言选项和 `/bin/config_generate` 的系统默认值。OpenWrt 按原生流程生成上海时区（Asia/Shanghai，UTC+8）和校时服务器（`ntp.aliyun.com`、`ntp.tencent.com`、`cn.pool.ntp.org`），无需额外的首启本地化脚本。保留旧配置升级时，已有设置可能继续生效。
 - ImageBuilder 和构建用软件包均取自 OpenWrt 官方源。成品的 `/etc/apk/repositories.d/distfeeds.list` 使用[中科大 OpenWrt 镜像](https://mirrors.ustc.edu.cn/help/openwrt.html)，保留上游版本、架构、内核 ABI 路径和签名校验。
 
 ## 预装软件
@@ -46,6 +46,6 @@
 
 ## 源码与许可
 
-本仓库构建脚本采用 [GPL-2.0-only](LICENSE)。镜像内各组件按各自许可证分发。对应版本可查阅 [OpenWrt 源码](https://github.com/openwrt/openwrt)、[LuCI](https://github.com/openwrt/luci)、[Packages](https://github.com/openwrt/packages)、[官方发布目录](https://downloads.openwrt.org/releases/) 和 [上游源码归档](https://sources.openwrt.org/)。历史镜像来自 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt)。
+本仓库构建脚本采用 [GPL-2.0-only](LICENSE)。镜像内各组件按各自许可证分发。对应版本可查阅 [OpenWrt 源码](https://github.com/openwrt/openwrt)、[LuCI](https://github.com/openwrt/luci)、[Packages](https://github.com/openwrt/packages)、[官方发布目录](https://downloads.openwrt.org/releases/) 和 [上游源码归档](https://sources.openwrt.org/)。早期构建使用 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt)。
 
 本项目由个人维护，与 OpenWrt、ImmortalWrt 官方团队无隶属关系。刷写前请备份配置和磁盘，并准备可用的恢复方式。

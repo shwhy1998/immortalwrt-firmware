@@ -170,24 +170,31 @@ jobs:
           grep -qx '  IMAGES := combined-efi.img' "$profile"
           # Keep build-time repositories untouched. Only the target rootfs uses USTC.
           awk -v prefix="$UPSTREAM/$VERSION/" 'NF && !/^#/ { if (index($0,prefix)!=1) exit 1; n++ } END { if (!n) exit 1 }' "$build_dir/repositories"
-          mkdir -p "$RUNNER_TEMP/files/etc/uci-defaults"
-          cat > "$RUNNER_TEMP/files/etc/uci-defaults/zz-localize" <<'SH'
-          uci -q batch <<'UCI'
-          set luci.main.lang='zh_cn'
-          set system.@system[0].zonename='Asia/Shanghai'
-          set system.@system[0].timezone='CST-8'
-          delete system.ntp.server
-          add_list system.ntp.server='ntp.aliyun.com'
-          add_list system.ntp.server='ntp.tencent.com'
-          add_list system.ntp.server='cn.pool.ntp.org'
-          UCI
-          SH
           image_writer="$RUNNER_TEMP/prepare-image.py"
           cat > "$image_writer" <<'PY'
           import sys
           from pathlib import Path
 
+          def replace_once(text, old, new):
+              if text.count(old) != 1:
+                  sys.exit(f"Unexpected upstream default: {old!r}")
+              return text.replace(old, new)
+
           root = Path(sys.argv[1])
+          luci = root / "etc/config/luci"
+          luci.write_text(replace_once(luci.read_text(), "option lang auto", "option lang 'zh_cn'"))
+
+          # Keep native board detection and generation of /etc/config/system.
+          generator = root / "bin/config_generate"
+          config = replace_once(generator.read_text(), "system.@system[-1].timezone='GMT0'",
+                                "system.@system[-1].timezone='CST-8'")
+          config = replace_once(config, "system.@system[-1].zonename='UTC'",
+                                "system.@system[-1].zonename='Asia/Shanghai'")
+          servers = ("ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org")
+          old_ntp = "\n".join(f"\t\tadd_list system.ntp.server='{i}.openwrt.pool.ntp.org'" for i in range(4))
+          new_ntp = "\n".join(f"\t\tadd_list system.ntp.server='{host}'" for host in servers)
+          generator.write_text(replace_once(config, old_ntp, new_ntp))
+
           feeds = root / "etc/apk/repositories.d/distfeeds.list"
           original = feeds.read_text()
           official = "https://downloads.openwrt.org/"
@@ -231,7 +238,6 @@ jobs:
           PY
           mapfile -t packages < "$RUNNER_TEMP/packages.txt"
           make -C "$build_dir" image PROFILE=generic ROOTFS_PARTSIZE="$ROOTFS_MIB" \
-            FILES="$RUNNER_TEMP/files" \
             PACKAGES="${packages[*]}" \
             BIN_DIR="$RUNNER_TEMP/images"
           manifests=("$RUNNER_TEMP"/images/*.manifest)
@@ -306,7 +312,16 @@ jobs:
             sudo debugfs -R "stat /usr/lib/lua/luci/i18n/$catalog.zh-cn.lmo" "$rootfs" 2>/dev/null |
               grep -Fq 'Type: regular'
           done
-          cmp "$RUNNER_TEMP/files/etc/uci-defaults/zz-localize" <(read_image /etc/uci-defaults/zz-localize)
+          read_image /etc/config/luci | grep -Fq "option lang 'zh_cn'"
+          config=$(read_image /bin/config_generate)
+          sh -n <<< "$config"
+          grep -Fq "system.@system[-1].timezone='CST-8'" <<< "$config"
+          grep -Fq "system.@system[-1].zonename='Asia/Shanghai'" <<< "$config"
+          for host in ntp.aliyun.com ntp.tencent.com cn.pool.ntp.org; do
+            grep -Fq "add_list system.ntp.server='$host'" <<< "$config"
+          done
+          sudo debugfs -R 'stat /etc/uci-defaults/zz-localize' "$rootfs" 2>&1 |
+            grep -Fq 'File not found'
           feeds=$(read_image /etc/apk/repositories.d/distfeeds.list)
           mirror="https://mirrors.ustc.edu.cn/openwrt/releases/${{ steps.version.outputs.version }}"
           awk -v prefix="$mirror/" 'NF && !/^#/ { if (index($0,prefix)!=1) exit 1 }' <<< "$feeds"
@@ -315,7 +330,7 @@ jobs:
           done
           grep -Fq "$mirror/targets/x86/64/kmods/" <<< "$feeds"
           printf '%s\n' "$feeds"
-          echo 'Confirmed Chinese catalogs, first-boot defaults and USTC APK feeds'
+          echo 'Confirmed built-in Chinese, timezone, NTP and USTC defaults without zz-localize'
           read_image /etc/shadow | awk -F: '$1=="root" { n++; if ($2!="") exit 1 } END { if (n!=1) exit 1 }'
           echo 'Confirmed no preset root password'
           sudo debugfs -R 'stat /usr/share/zoneinfo/Asia/Shanghai' "$rootfs" 2>/dev/null |

@@ -1,5 +1,11 @@
 # 更新记录
 
+## OpenWrt 25.12.7 · 2026-12-26 重构建
+
+### 修改
+
+- 构建时写入 LuCI 简体中文、上海时区和 NTP 默认值，移除自定义首启脚本 `zz-localize`。
+
 ## OpenWrt 25.12.7 · 2026-12-26
 
 ### 新增
@@ -11,7 +17,7 @@
 ### 修改
 
 - 仓库更名为 `openwrt-firmware`，使用 OpenWrt 官方稳定版 ImageBuilder 和官方构建依赖。
-- 提供 x86_64 UEFI ext4 镜像，根分区与文件系统均为 2560 MiB。历史 ImmortalWrt 25.12.2 镜像保留原有大小。
+- 提供 x86_64 UEFI ext4 镜像，根分区与文件系统均为 2560 MiB。
 - 使用 dnsmasq-full 和 OpenSSH/SFTP，按版本和包清单分别缓存构建工具与 APK。
 
 ### 移除
