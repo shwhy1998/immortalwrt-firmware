@@ -1,4 +1,4 @@
-name: Build ImmortalWrt x86-64
+name: Build OpenWrt x86-64
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       rebuild:
-        description: 'Rebuild and verify the latest version without replacing an existing release.'
+        description: 'Build and verify only, even when the release does not exist.'
         type: boolean
         default: false
       stage_replacement:
@@ -22,15 +22,15 @@ permissions:
 
 env:
   GH_REPO: ${{ github.repository }}
-  UPSTREAM: https://downloads.immortalwrt.org/releases
-  FIRST_VERSION: '25.12.2'
+  UPSTREAM: https://downloads.openwrt.org/releases
+  FIRST_VERSION: '25.12.7'
 
 defaults:
   run:
     shell: bash
 
 concurrency:
-  group: immortalwrt-release
+  group: openwrt-release
   cancel-in-progress: false
 
 jobs:
@@ -58,7 +58,7 @@ jobs:
             cut -d '"' -f 2 | tr -d '/' | sort -Vu | tail -n 1)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$(printf '%s\n' "$FIRST_VERSION" "$version" | sort -V | tail -n 1)" == "$version" ]]
-          tag="$version"
+          tag="openwrt-$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           # A failed upload may leave a draft. Keep its ID so the next run can resume it.
@@ -68,7 +68,7 @@ jobs:
           draft_id=$(jq -r 'select(.draft == true) | .id' <<< "$release")
           echo "draft_id=$draft_id" >> "$GITHUB_OUTPUT"
           if [[ -n "$published" ]]; then
-            image="immortalwrt-$version-x86-64-generic-ext4-combined-efi.img.gz"
+            image="openwrt-$version-x86-64-generic-ext4-combined-efi.img.gz"
             if ! jq -e --arg image "$image" '
               [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $assets |
               all([$image, "SHA256SUMS"][]; . as $name | $assets | index($name) != null)
@@ -78,23 +78,53 @@ jobs:
             fi
             echo "Already published: $tag"
           fi
-          if [[ -z "$published" ]]; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" != refs/heads/main || "$REBUILD" == true ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
           elif [[ "$STAGE_REPLACEMENT" == true ]]; then
+            if [[ -z "$published" ]]; then
+              echo "::error::Cannot stage a replacement before $tag has been published."
+              exit 1
+            fi
             echo "stage=true" >> "$GITHUB_OUTPUT"
-          fi
-          if [[ -z "$published" || "$REBUILD" == true || "$STAGE_REPLACEMENT" == true ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif [[ -z "$published" ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Restore and save the versioned build cache
+      - name: Prepare package selection
+        id: plan
+        if: steps.version.outputs.build == 'true'
+        run: |
+          packages=(
+            luci-ssl zoneinfo-core zoneinfo-asia
+            luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn luci-i18n-package-manager-zh-cn
+            -dnsmasq dnsmasq-full -dropbear openssh-server openssh-sftp-server
+            open-vm-tools kmod-vmxnet3 kmod-tun kmod-nft-tproxy kmod-nft-socket
+            ddns-scripts-dnspod-v3 acme-acmesh-dnsapi
+            curl jq tcpdump conntrack bind-host
+          )
+          for app in ddns acme upnp banip ttyd uhttpd; do
+            packages+=("luci-app-$app" "luci-i18n-$app-zh-cn")
+          done
+          printf '%s\n' "${packages[@]}" > "$RUNNER_TEMP/packages.txt"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/packages.txt" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache official ImageBuilder archive
         if: steps.version.outputs.build == 'true'
         uses: actions/cache@v5
         with:
-          path: |
-            ${{ runner.temp }}/immortalwrt-imagebuilder-${{ steps.version.outputs.version }}-x86-64.Linux-x86_64.tar.zst
-            ${{ runner.temp }}/immortalwrt-imagebuilder-${{ steps.version.outputs.version }}-x86-64.Linux-x86_64/dl
-          key: immortalwrt-imagebuilder-ubuntu24-x86_64-${{ steps.version.outputs.version }}-v1
+          path: ${{ runner.temp }}/openwrt-imagebuilder-${{ steps.version.outputs.version }}-x86-64.Linux-x86_64.tar.zst
+          key: openwrt-ib-v2-x86_64-${{ steps.version.outputs.version }}
+
+      - name: Cache downloaded APKs without repository indexes
+        if: steps.version.outputs.build == 'true'
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/openwrt-imagebuilder-${{ steps.version.outputs.version }}-x86-64.Linux-x86_64/dl/*.apk
+          key: openwrt-apk-v2-x86_64-${{ steps.version.outputs.version }}-${{ steps.plan.outputs.digest }}
+          restore-keys: |
+            openwrt-apk-v2-x86_64-${{ steps.version.outputs.version }}-
 
       - name: Install ImageBuilder dependencies
         if: steps.version.outputs.build == 'true'
@@ -108,18 +138,17 @@ jobs:
             fi
           done
           if (( ${#missing[@]} > 0 )); then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends "${missing[@]}"
           fi
 
       - name: Build with the official ImageBuilder
         if: steps.version.outputs.build == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          FIRMWARE_ROOT_PASSWORD_HASH: ${{ secrets.FIRMWARE_ROOT_PASSWORD_HASH }}
         run: |
           source_url="$UPSTREAM/$VERSION/targets/x86/64"
-          archive="immortalwrt-imagebuilder-$VERSION-x86-64.Linux-x86_64.tar.zst"
+          archive="openwrt-imagebuilder-$VERSION-x86-64.Linux-x86_64.tar.zst"
           cd "$RUNNER_TEMP"
           curl -fsSLO --retry 3 --connect-timeout 15 --max-time 90 "$source_url/sha256sums"
           awk -v name="$archive" '$2 == name || $2 == "*" name' sha256sums |
@@ -139,27 +168,34 @@ jobs:
           profile="$build_dir/target/linux/x86/image/64.mk"
           sed -i '/^define Device\/generic$/a\  IMAGES := combined-efi.img\n  ARTIFACTS :=\n  KERNEL_INSTALL :=' "$profile"
           grep -qx '  IMAGES := combined-efi.img' "$profile"
-          hash_writer="$RUNNER_TEMP/set-root-password-hash.py"
-          cat > "$hash_writer" <<'PY'
-          import os
+          # Keep build-time repositories untouched. Only the target rootfs uses USTC.
+          awk -v prefix="$UPSTREAM/$VERSION/" 'NF && !/^#/ { if (index($0,prefix)!=1) exit 1; n++ } END { if (!n) exit 1 }' "$build_dir/repositories"
+          mkdir -p "$RUNNER_TEMP/files/etc/uci-defaults"
+          cat > "$RUNNER_TEMP/files/etc/uci-defaults/zz-localize" <<'SH'
+          uci -q batch <<'UCI'
+          set luci.main.lang='zh_cn'
+          set system.@system[0].zonename='Asia/Shanghai'
+          set system.@system[0].timezone='CST-8'
+          delete system.ntp.server
+          add_list system.ntp.server='ntp.aliyun.com'
+          add_list system.ntp.server='ntp.tencent.com'
+          add_list system.ntp.server='cn.pool.ntp.org'
+          UCI
+          SH
+          image_writer="$RUNNER_TEMP/prepare-image.py"
+          cat > "$image_writer" <<'PY'
           import sys
           from pathlib import Path
 
-          password_hash = os.environ.get("FIRMWARE_ROOT_PASSWORD_HASH", "")
-          if not password_hash.startswith("$") or any(c in password_hash for c in ":\r\n"):
-              sys.exit("Missing or invalid firmware root password hash")
-
-          shadow = Path(sys.argv[1])
-          lines = shadow.read_text(encoding="utf-8").splitlines(keepends=True)
-          entries = [index for index, line in enumerate(lines) if line.startswith("root:")]
-          if len(entries) != 1:
-              sys.exit("Expected exactly one root entry in the image shadow file")
-          index = entries[0]
-          user, _, attributes = lines[index].split(":", 2)
-          lines[index] = f"{user}:{password_hash}:{attributes}"
-          shadow.write_text("".join(lines), encoding="utf-8")
+          root = Path(sys.argv[1])
+          feeds = root / "etc/apk/repositories.d/distfeeds.list"
+          original = feeds.read_text()
+          official = "https://downloads.openwrt.org/"
+          if official not in original:
+              sys.exit("Expected official APK feeds in target rootfs")
+          feeds.write_text(original.replace(official, "https://mirrors.ustc.edu.cn/openwrt/"))
           PY
-          python3 - "$build_dir/Makefile" "$hash_writer" "$build_dir/scripts/gen_image_generic.sh" <<'PY'
+          python3 - "$build_dir/Makefile" "$image_writer" "$build_dir/scripts/gen_image_generic.sh" <<'PY'
           import shlex
           import sys
           from pathlib import Path
@@ -169,7 +205,7 @@ jobs:
           recipe = "\t$(call prepare_rootfs,$(TARGET_DIR),$(USER_FILES),$(DISABLED_SERVICES))\n"
           if source.count(recipe) != 1:
               sys.exit("ImageBuilder root filesystem preparation recipe has changed")
-          hook = f'\t@python3 {shlex.quote(sys.argv[2])} "$(TARGET_DIR)/etc/shadow"\n'
+          hook = f'\t@python3 {shlex.quote(sys.argv[2])} "$(TARGET_DIR)"\n'
           makefile.write_text(source.replace(recipe, recipe + hook))
 
           generator = Path(sys.argv[3])
@@ -193,19 +229,35 @@ jobs:
           else:
               print("ImageBuilder disk generator has changed; using its default writes")
           PY
+          mapfile -t packages < "$RUNNER_TEMP/packages.txt"
           make -C "$build_dir" image PROFILE=generic ROOTFS_PARTSIZE="$ROOTFS_MIB" \
-            PACKAGES="zoneinfo-core zoneinfo-asia" \
+            FILES="$RUNNER_TEMP/files" \
+            PACKAGES="${packages[*]}" \
             BIN_DIR="$RUNNER_TEMP/images"
+          manifests=("$RUNNER_TEMP"/images/*.manifest)
+          test "${#manifests[@]}" -eq 1
+          cut -d' ' -f1 "${manifests[0]}" > "$RUNNER_TEMP/installed"
+          for pkg in "${packages[@]}" kmod-igc ppp-mod-pppoe; do
+            if [[ "$pkg" == -* ]]; then
+              if grep -Fxq -- "${pkg#-}" "$RUNNER_TEMP/installed"; then
+                echo "::error::Unexpected package: ${pkg#-}"
+                exit 1
+              fi
+            elif ! grep -Fxq -- "$pkg" "$RUNNER_TEMP/installed"; then
+              echo "::error::Missing package: $pkg"
+              exit 1
+            fi
+          done
+          echo 'Confirmed package selection and removal of dnsmasq and dropbear'
 
       - name: Verify the EFI image
         id: image
         if: steps.version.outputs.build == 'true'
-        env:
-          FIRMWARE_ROOT_PASSWORD_HASH: ${{ secrets.FIRMWARE_ROOT_PASSWORD_HASH }}
         run: |
           cd "$RUNNER_TEMP/images"
           expected_bytes=$((ROOTFS_MIB * 1024 * 1024))
           images=( *-generic-ext4-combined-efi.img )
+          test "${images[0]}" = "openwrt-${{ steps.version.outputs.version }}-x86-64-generic-ext4-combined-efi.img"
           test "${#images[@]}" -eq 1
           test -f "${images[0]}"
           raw="$RUNNER_TEMP/images/${images[0]}"
@@ -241,11 +293,31 @@ jobs:
           blocks=$(awk -F: '$1 == "Block count" {print $2 + 0}' <<< "$stats")
           block_size=$(awk -F: '$1 == "Block size" {print $2 + 0}' <<< "$stats")
           test "$((blocks * block_size))" -eq "$expected_bytes"
-          image_root_hash=$(sudo debugfs -R 'cat /etc/shadow' "$rootfs" 2>/dev/null |
-            awk -F: '$1 == "root" { print $2 }')
-          test -n "$FIRMWARE_ROOT_PASSWORD_HASH"
-          test "$image_root_hash" = "$FIRMWARE_ROOT_PASSWORD_HASH"
-          echo 'Confirmed configured root password hash in image'
+          release_info=$(sudo debugfs -R 'cat /etc/openwrt_release' "$rootfs" 2>/dev/null)
+          grep -Fxq "DISTRIB_ID='OpenWrt'" <<< "$release_info"
+          grep -Fxq "DISTRIB_RELEASE='${{ steps.version.outputs.version }}'" <<< "$release_info"
+          sudo debugfs -R 'stat /www/cgi-bin/luci' "$rootfs" 2>/dev/null |
+            grep -Fq 'Type: regular'
+          echo 'Confirmed OpenWrt version and LuCI in image'
+          read_image() {
+            sudo debugfs -R "cat $1" "$rootfs" 2>/dev/null
+          }
+          for catalog in base firewall package-manager ddns acme upnp banip ttyd uhttpd; do
+            sudo debugfs -R "stat /usr/lib/lua/luci/i18n/$catalog.zh-cn.lmo" "$rootfs" 2>/dev/null |
+              grep -Fq 'Type: regular'
+          done
+          cmp "$RUNNER_TEMP/files/etc/uci-defaults/zz-localize" <(read_image /etc/uci-defaults/zz-localize)
+          feeds=$(read_image /etc/apk/repositories.d/distfeeds.list)
+          mirror="https://mirrors.ustc.edu.cn/openwrt/releases/${{ steps.version.outputs.version }}"
+          awk -v prefix="$mirror/" 'NF && !/^#/ { if (index($0,prefix)!=1) exit 1 }' <<< "$feeds"
+          for path in targets/x86/64/packages packages/x86_64/base packages/x86_64/luci; do
+            grep -Fxq "$mirror/$path/packages.adb" <<< "$feeds"
+          done
+          grep -Fq "$mirror/targets/x86/64/kmods/" <<< "$feeds"
+          printf '%s\n' "$feeds"
+          echo 'Confirmed Chinese catalogs, first-boot defaults and USTC APK feeds'
+          read_image /etc/shadow | awk -F: '$1=="root" { n++; if ($2!="") exit 1 } END { if (n!=1) exit 1 }'
+          echo 'Confirmed no preset root password'
           sudo debugfs -R 'stat /usr/share/zoneinfo/Asia/Shanghai' "$rootfs" 2>/dev/null |
             grep -Fq 'Type: regular'
           echo 'Confirmed pre-baked zoneinfo-core and zoneinfo-asia in image'
@@ -267,6 +339,7 @@ jobs:
           cd "$RUNNER_TEMP/release"
           compressed="${IMAGE##*/}.gz"
           pigz -n -1c "$IMAGE" > "$compressed"
+          pigz -t "$compressed"
           sha256sum -- "$compressed" > SHA256SUMS
           # A stale workflow revision can cause the release API to reject a new tag.
           head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
@@ -274,10 +347,10 @@ jobs:
             echo '::error::main changed during the build. Run the workflow from the latest main commit.'
             exit 1
           fi
-          notes="基于 ImmortalWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 ${ROOTFS_MIB} MiB。镜像内已设置 root 密码哈希。解压 .img.gz 得到 .img。"
+          notes="基于 OpenWrt $VERSION 官方 ImageBuilder。x86_64 UEFI 裸磁盘镜像，根分区和 ext4 文件系统均为 ${ROOTFS_MIB} MiB。内置简体中文 LuCI、dnsmasq-full、OpenSSH 和 VMware 工具，APK 使用中科大镜像。未预置 root 密码，请先在隔离网络中通过 LuCI 或控制台设置密码，再连接外网。解压 .img.gz 得到 .img。QEMU TCG 的 max CPU 模式下观察到 sshd 崩溃，实机和 VMware 尚未验证，请保留控制台访问。"
           if [[ "$STAGE_REPLACEMENT" == true ]]; then
             gh release create "staging-$TAG-$GITHUB_RUN_ID" --target "$GITHUB_SHA" \
-              --draft --title "ImmortalWrt $VERSION" --notes "$notes" \
+              --draft --title "OpenWrt $VERSION" --notes "$notes" \
               -- "$compressed" SHA256SUMS
             exit 0
           fi
@@ -289,7 +362,7 @@ jobs:
           else
             gh release create "$TAG" --target "$GITHUB_SHA" \
               --latest \
-              --title "ImmortalWrt $VERSION" \
+              --title "OpenWrt $VERSION" \
               --notes "$notes" \
               -- "$compressed" SHA256SUMS
           fi
@@ -318,7 +391,7 @@ jobs:
             '
           }
 
-          release_pattern='^(?<version>[0-9]+\.[0-9]+\.[0-9]+)$'
+          release_pattern='^openwrt-(?<version>[0-9]+\.[0-9]+\.[0-9]+)$'
           releases=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
             jq '[.[][] | select(.draft == false and .prerelease == false)]')
           jq -e --arg tag "$LATEST_TAG" '
@@ -327,7 +400,7 @@ jobs:
           cache_versions=$(jq -cn --arg version "$LATEST_VERSION" '[$version]')
           caches=$(gh api --paginate --slurp "repos/$GH_REPO/actions/caches?per_page=100" |
             jq '[.[].actions_caches[]]')
-          old_caches=$(stale key '^immortalwrt-imagebuilder-ubuntu24-x86_64-(?<version>[0-9]+\.[0-9]+\.[0-9]+)-v[0-9]+$' "$cache_versions" <<< "$caches")
+          old_caches=$(stale key '^openwrt-(ib|apk)-v2-x86_64-(?<version>[0-9]+\.[0-9]+\.[0-9]+)(-[a-f0-9]{16})?$' "$cache_versions" <<< "$caches")
           echo "Retaining ImageBuilder cache for $LATEST_VERSION"
           for id in $old_caches; do
             gh api --method DELETE "repos/$GH_REPO/actions/caches/$id"
